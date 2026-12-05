@@ -1,0 +1,41 @@
+name: build-dual-sys-helper
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  helper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/UniXNU
+          path: UniXNU
+
+      - name: cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu file
+
+      - name: build f2fs-shrink (aarch64 static)
+        run: |
+          cd UniXNU
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra \
+            scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink
+          file f2fs-shrink
+          ls -l f2fs-shrink
+          sha256sum f2fs-shrink
+          echo "--- self test (host arch cannot run it, only check ELF) ---"
+          aarch64-linux-gnu-readelf -h f2fs-shrink | sed -n '1,20p'
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: f2fs-shrink-aarch64
+          path: UniXNU/f2fs-shrink
+          if-no-files-found: error
