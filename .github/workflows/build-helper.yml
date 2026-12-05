@@ -25,7 +25,7 @@ jobs:
           aarch64-linux-gnu-gcc --version | head -1
           ls /usr/aarch64-linux-gnu/lib | head
 
-      - name: build f2fs-shrink (aarch64 static)
+      - name: build f2fs-shrink (aarch64 glibc static)
         run: |
           cd UniXNU
           aarch64-linux-gnu-gcc --sysroot=/usr/aarch64-linux-gnu \
@@ -36,9 +36,26 @@ jobs:
           sha256sum f2fs-shrink
           aarch64-linux-gnu-readelf -h f2fs-shrink | sed -n '1,18p'
 
+      - name: build f2fs-shrink (aarch64 musl static, better bet on Android)
+        run: |
+          cd UniXNU
+          curl -sSL -o zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          tar -xf zig.tar.xz
+          Z=$(ls -d zig-linux-x86_64-*)
+          ./$Z/zig cc -target aarch64-linux-musl -static -O2 -Wall \
+            scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink-musl
+          file f2fs-shrink-musl
+          ls -l f2fs-shrink-musl
+          sha256sum f2fs-shrink-musl
+          ./$Z/zig cc -target x86_64-linux-musl -static -O2 -DF2FS_SELF_TEST_ONLY \
+            scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink-selftest
+          ./f2fs-shrink-selftest self-test
+
       - name: upload
         uses: actions/upload-artifact@v4
         with:
           name: f2fs-shrink-aarch64
-          path: UniXNU/f2fs-shrink
+          path: |
+            UniXNU/f2fs-shrink
+            UniXNU/f2fs-shrink-musl
           if-no-files-found: error
