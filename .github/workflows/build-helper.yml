@@ -20,18 +20,21 @@ jobs:
       - name: cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu file
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu file
+          aarch64-linux-gnu-gcc --version | head -1
+          ls /usr/aarch64-linux-gnu/lib | head
 
       - name: build f2fs-shrink (aarch64 static)
         run: |
           cd UniXNU
-          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra \
+          aarch64-linux-gnu-gcc --sysroot=/usr/aarch64-linux-gnu \
+            -static -O2 -Wall -Wextra \
             scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink
           file f2fs-shrink
           ls -l f2fs-shrink
           sha256sum f2fs-shrink
-          echo "--- self test (host arch cannot run it, only check ELF) ---"
-          aarch64-linux-gnu-readelf -h f2fs-shrink | sed -n '1,20p'
+          aarch64-linux-gnu-readelf -h f2fs-shrink | sed -n '1,18p'
 
       - name: upload
         uses: actions/upload-artifact@v4
