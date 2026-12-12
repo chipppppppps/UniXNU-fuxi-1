@@ -21,6 +21,18 @@ on:
         description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
         type: boolean
         default: false
+      usb_debug:
+        description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
+        type: boolean
+        default: false
+      absinthe_relay:
+        description: "Optional Mac LAN Absinthe relay host[:port] for Apple ID / iCloud login (e.g. 192.168.1.25:16969)"
+        type: string
+        default: ""
+      fp_engines_url:
+        description: "Optional URL to Apple Music arm64-v8a .zip/.apk/.apks/.tar.gz containing libCoreADI.so & libstoreapi.so (overrides FUXI_FP_ENGINES_URL secret)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -124,16 +136,122 @@ jobs:
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
           key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+      - name: pin ath12k freebsd sources
+        # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
+        # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
+        # as soon as upstream commits. Pre-seed deps/freebsd at the locked commit before
+        # build-wifi-userspace.py / build-ath12k-wifi.py run fetch-sources.sh.
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FREEBSD_LOCKED: 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+        run: |
+          deps=UniXNU/out/feeds/Ath12kWifi-eb060acf/deps/freebsd
+          if [ -d "$deps/.git" ] && [ "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED" ]; then
+            echo "freebsd already at $FREEBSD_LOCKED"
+            exit 0
+          fi
+          rm -rf "$deps"
+          git init -q "$deps"
+          git -C "$deps" remote add origin https://github.com/freebsd/freebsd-src.git
+          git -C "$deps" fetch --depth 1 --filter=blob:none origin "$FREEBSD_LOCKED"
+          git -C "$deps" checkout -q FETCH_HEAD
+          git -C "$deps" sparse-checkout init --no-cone
+          test "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED"
+          echo "freebsd pinned at $FREEBSD_LOCKED"
+      - name: restore wcn7850 firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/wcn7850
+          key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
+      - name: restore bluetooth firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/qca
+          key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
+      - name: restore appsync signer cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/.cache/appsync-signer
+          key: appsync-signer-ios27-${{ hashFiles('UniXNU/scripts/appsync/signer.py', 'UniXNU/scripts/appsync/signer-sources.json', 'UniXNU/scripts/appsync/ldid-library.cpp', 'UniXNU/scripts/appsync/ldid-adhoc.patch') }}
+      - name: restore os assets cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
+          key: fuxi-os-assets-${{ inputs.os }}-v2
+      - name: check CoreADI fp-engines config
+        id: fp-engines-check
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+        run: |
+          if [ -n "$FP_ENGINES_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: restore unicorn ios arm64 cache
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/unicorn-ios
+          key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-fpengine.py') }}
+      - name: build fuxi-fpengine and stage CoreADI libraries
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        working-directory: UniXNU-fuxi
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/fp-engines-archive"
+          if [[ "$FP_ENGINES_URL" == https://api.github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$FP_ENGINES_URL" -o "$archive"
+          elif [[ "$FP_ENGINES_URL" == https://github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$FP_ENGINES_URL" -o "$archive"
+          else
+            curl -fsSL "$FP_ENGINES_URL" -o "$archive"
+          fi
+          python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
+          rm -f "$archive"
+          python3 scripts/build-fuxi-fpengine.py \
+            --cache-dir .cache/unicorn-ios \
+            --output "$RUNNER_TEMP/fuxi-fpengine"
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
+          if [ -n "${{ inputs.absinthe_relay }}" ]; then
+            extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-fpengine" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
+            extra+=(--fpengine-bin "$RUNNER_TEMP/fuxi-fpengine" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
+          fi
+          assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \
             --unixnu ../UniXNU \
             --apple-trust "$RUNNER_TEMP/apple-trust.bundle" \
             --output-addon "$RUNNER_TEMP/gpuaddon.bin" \
             --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
-            --target ios27
+            --target ios27 \
+            --wifi \
+            --audio \
+            --camera \
+            --bluetooth \
+            --appsync \
+            --appleid \
+            --os "${{ inputs.os }}" \
+            --os-launchd-plist "$assets/os-launchd.plist" \
+            --os-bluetoothd "$assets/bluetoothd" \
+            --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
+            --os-appsync-root "$assets/appsync" \
+            "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output
         if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
@@ -193,6 +311,26 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
+      - name: enable usb debug serial mode
+        if: ${{ inputs.usb_debug && !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old = '  "usb=1",\n'
+          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
+          if old not in text:
+              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
+          updated = text.replace(old, new, 1)
+          p.write_text(updated)
+          board = tomllib.loads(updated)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f'usb_debug enabled: kernel_args={len(cmdline)}/1000 B')
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -249,7 +387,7 @@ jobs:
         if: ${{ !inputs.root_image_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}
+          name: images-${{ inputs.os }}${{ inputs.usb_debug && '-usb-debug' || '' }}
           retention-days: 7
           if-no-files-found: error
           path: |

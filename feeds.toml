@@ -35,3 +35,10 @@ name = "ShengHidInput"
 kind = "refer"
 git = "https://github.com/UniXNU/ShengHidInput.git"
 commit = "114061452959a547aaa08f9ca5aa54033394ca2f"
+
+# Qualcomm SM8550 DWC3 USB device/host controller behind AppleUSBXDCI / AppleUSBXHCI.
+[[source]]
+name = "QcomDwc3"
+kind = "refer"
+git = "https://github.com/UniXNU/QcomDwc3.git"
+commit = "f5edd26d8c539a4faff2c6de151ba4a3c8796bde"

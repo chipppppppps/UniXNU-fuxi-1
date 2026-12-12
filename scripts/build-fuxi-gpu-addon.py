@@ -8,6 +8,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -196,7 +197,776 @@ def adapt_fuxi_plugin(source):
             streamText(*gpu, text);'''
     if source.count(old_report) != 1:
         raise SystemExit('Cannot locate the AdrenoMetal device-open failure report')
-    return source.replace(old_report, new_report, 1)
+    source = source.replace(old_report, new_report, 1)
+
+    # fuxi panel brightness (docs/zh/porting/display.md, "iPadOS 27 virtual platform"): the board sets ADT vmm-present, so CoreBrightness
+    # in backboardd picks VMBLControl, which drops every brightness request. UniXNU scripts/appsync/BacklightMode.m makes initBLControl:
+    # take the physical mode (1 instead of 3); fuxi loads no AppSync, and this plugin already runs in backboardd, so the same swizzle
+    # goes here. Inactive unless the method has the ABI BacklightMode.m expects.
+    source += r'''
+#include <objc/runtime.h>
+#include <dlfcn.h>
+#include <stdlib.h>
+static BOOL (*fuxiOriginalInitBLControl)(id, SEL, long long);
+static BOOL fuxiInitBLControl(id self, SEL command, long long mode) {
+    return fuxiOriginalInitBLControl(self, command, mode == 3 ? 1 : mode);
+}
+__attribute__((constructor)) static void fuxiBacklightMode(void) {
+    if (strcmp(getprogname(), "backboardd")) return;
+    @autoreleasepool {
+        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
+        Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));
+        char type[16] = "";
+        if (method) method_getArgumentType(method, 2, type, sizeof(type));
+        if (!method || method_getNumberOfArguments(method) != 3 || !type[0] || !strchr("qQlL", type[0])) {
+            NSLog(@"[fuxi backlight] initBLControl: ABI mismatch; inactive");
+            return;
+        }
+        fuxiOriginalInitBLControl = (BOOL (*)(id, SEL, long long))method_setImplementation(method, (IMP)fuxiInitBLControl);
+        NSLog(@"[fuxi backlight] physical brightness control selected");
+    }
+}
+'''
+    # fuxi status bar: V57AP is an island phone, so StatusKitUI (SpringBoard) and UIKit (apps) pick a DynamicSplit provider laid out
+    # around the island of a 1206-pixel-wide screen; on this 1080x2400 panel only the battery shows. Both frameworks carry Split1080,
+    # the provider of 1080-pixel-wide notch screens: when the chosen class is a DynamicSplit one or the Fallback, use that instead.
+    source += r'''
+static char fuxiChosenProvider[48] = "none";
+static char fuxiLiveProvider[40] = "none";
+static Class (*fuxiOriginalSTUIProvider)(id, SEL);
+static Class (*fuxiOriginalUIKitProvider)(id, SEL);
+static Class fuxiPreferredSplitClass(const char *primary, const char *fallback) {
+    Class c = objc_getClass(primary);
+    return c ? c : objc_getClass(fallback);
+}
+static BOOL fuxiScreenIsWide(id screen) {
+    if (!screen) {
+        Class screenClass = objc_getClass("UIScreen");
+        if (screenClass) screen = ((id (*)(id, SEL))objc_msgSend)((id)screenClass, sel_registerName("mainScreen"));
+    }
+    if (!screen) return NO;
+    SEL nbSel = sel_registerName("nativeBounds");
+    if ([screen respondsToSelector:nbSel]) {
+        CGRect nb = ((CGRect (*)(id, SEL))objc_msgSend)(screen, nbSel);
+        double w = nb.size.width < nb.size.height ? nb.size.width : nb.size.height;
+        if (w >= 1200.0) return YES;
+    }
+    if ([screen respondsToSelector:@selector(bounds)]) {
+        CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(screen, @selector(bounds));
+        double w = b.size.width < b.size.height ? b.size.width : b.size.height;
+        if (w >= 395.0) return YES;
+    }
+    return NO;
+}
+static BOOL fuxiShouldReplaceProvider(const char *name, id screen) {
+    if (strstr(name, "Fallback")) return YES;
+    if (strstr(name, "DynamicSplit") && !fuxiScreenIsWide(screen)) return YES;
+    return NO;
+}
+static Class fuxiPickProvider(Class chosen, const char *split1125, const char *split1080) {
+    const char *name = chosen ? class_getName(chosen) : "";
+    const char *tail = strstr(name, "Provider_");
+    strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
+    if (fuxiShouldReplaceProvider(name, nil)) {
+        Class replacement = fuxiPreferredSplitClass(split1125, split1080);
+        if (replacement) return replacement;
+    }
+    return chosen;
+}
+static Class fuxiSTUIProvider(id self, SEL command) {
+    return fuxiPickProvider(fuxiOriginalSTUIProvider(self, command),
+                            "STUIStatusBarVisualProvider_Split1125",
+                            "STUIStatusBarVisualProvider_Split1080");
+}
+static Class fuxiUIKitProvider(id self, SEL command) {
+    return fuxiPickProvider(fuxiOriginalUIKitProvider(self, command),
+                            "_UIStatusBarVisualProvider_Split1125",
+                            "_UIStatusBarVisualProvider_Split1080");
+}
+// Status bars made before this plugin loaded keep the provider they picked: on their next layout, one whose provider is a DynamicSplit
+// or the Fallback is reset once (resetVisualProvider asks _visualProviderClass again, now hooked).
+static void (*fuxiOriginalSTUILayout)(id, SEL);
+static void (*fuxiOriginalUIKitLayout)(id, SEL);
+static char fuxiResetKey;
+static void fuxiResetIfNeeded(id self) {
+    {
+        id live = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("visualProvider"));
+        const char *n = live ? object_getClassName(live) : "nil";
+        const char *t = strstr(n, "Provider_");
+        strlcpy(fuxiLiveProvider, t ? t + 9 : n, sizeof fuxiLiveProvider);
+    }
+    if (objc_getAssociatedObject(self, &fuxiResetKey)) return;
+    objc_setAssociatedObject(self, &fuxiResetKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    id provider = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("visualProvider"));
+    const char *name = provider ? object_getClassName(provider) : "";
+    const char *tail = strstr(name, "Provider_");
+    strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
+    if (fuxiShouldReplaceProvider(name, nil) && [self respondsToSelector:sel_registerName("resetVisualProvider")])
+        ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("resetVisualProvider"));
+}
+// Round 16+: on narrow override canvases (360pt/375pt), nudge leading/trailing regions inward and slightly down so time and
+// battery/Wi-Fi clear the corner radius without crowding the center punch-hole. On native 402pt (1206x2622) DynamicSplit, leave intact.
+static int fuxiNudged;
+static void fuxiNudgeRegions(id bar) {
+    SEL regionsSel = sel_registerName("regions");
+    if (![bar respondsToSelector:regionsSel]) return;
+    double barW = 0;
+    if ([bar respondsToSelector:@selector(bounds)]) {
+        CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(bar, @selector(bounds));
+        barW = b.size.width;
+    }
+    if (barW >= 395.0) return;
+    const double magX = (barW >= 370.0) ? 12.0 : 18.0;
+    const double magY = (barW >= 370.0) ? 6.0 : 7.0;
+    id regions = ((id (*)(id, SEL))objc_msgSend)(bar, regionsSel);
+    NSArray *list = [regions isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)regions allValues] :
+                    [regions isKindOfClass:[NSArray class]] ? (NSArray *)regions : nil;
+    for (id region in list) {
+        if (![region respondsToSelector:@selector(identifier)] || ![region respondsToSelector:sel_registerName("contentView")]) continue;
+        id ident = ((id (*)(id, SEL))objc_msgSend)(region, @selector(identifier));
+        if (![ident isKindOfClass:[NSString class]]) continue;
+        NSString *name = [(NSString *)ident lowercaseString];
+        double dx = 0;
+        if ([name containsString:@"leading"]) dx = magX;
+        else if ([name containsString:@"trailing"]) dx = -magX;
+        else continue;
+        id view = ((id (*)(id, SEL))objc_msgSend)(region, sel_registerName("contentView"));
+        Class viewClass = objc_getClass("UIView");
+        SEL setTransform = sel_registerName("setTransform:");
+        if (!view || !viewClass || ![view isKindOfClass:viewClass] || ![view respondsToSelector:setTransform]) continue;
+        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, magY};
+        ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(view, setTransform, move);
+        ++fuxiNudged;
+    }
+}
+static void fuxiSTUILayout(id self, SEL command) {
+    fuxiResetIfNeeded(self);
+    fuxiOriginalSTUILayout(self, command);
+    fuxiNudgeRegions(self);
+}
+static void fuxiUIKitLayout(id self, SEL command) {
+    fuxiResetIfNeeded(self);
+    fuxiOriginalUIKitLayout(self, command);
+    fuxiNudgeRegions(self);
+}
+// The provider class is picked in two steps: the status bar's _visualProviderClass gives a family (iOS, Phone, Split, DynamicSplit),
+// then the family's +visualProviderSubclassForScreen:visualProviderInfo: picks one for the screen. Each family's class method is
+// wrapped: a Fallback or DynamicSplit answer becomes Split1125 (preferred for 375pt canvas) or Split1080.
+static int fuxiSubclassHooks;
+static void fuxiHookSubclassPicker(const char *family, const char *split1125, const char *split1080) {
+    Class meta = objc_getMetaClass(family);
+    SEL picker = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
+    Method m = meta ? class_getInstanceMethod(meta, picker) : NULL;
+    if (!m || method_getImplementation(m) == NULL) return;
+    // Only a method this class itself defines (not inherited) is wrapped, once.
+    unsigned count = 0; BOOL own = NO;
+    Method *list = class_copyMethodList(meta, &count);
+    for (unsigned i = 0; i < count; ++i) if (list[i] == m) own = YES;
+    free(list);
+    if (!own) return;
+    typedef Class (*Picker)(id, SEL, id, id);
+    __block Picker original = (Picker)method_getImplementation(m);
+    const char *primary = split1125;
+    const char *fallback = split1080;
+    IMP wrapped = imp_implementationWithBlock(^Class(id cls, id screen, id info) {
+        Class chosen = original(cls, picker, screen, info);
+        const char *name = chosen ? class_getName(chosen) : "";
+        const char *tail = strstr(name, "Provider_");
+        strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
+        if (fuxiShouldReplaceProvider(name, screen)) {
+            Class replacement = fuxiPreferredSplitClass(primary, fallback);
+            if (replacement) return replacement;
+        }
+        return chosen;
+    });
+    if (method_setImplementation(m, wrapped)) ++fuxiSubclassHooks;
+}
+// Whatever path picks the Fallback, its instances are made by +allocWithZone:; that answer becomes a Split1125/Split1080 instance.
+static int fuxiAllocSwaps;
+static void fuxiHookFallbackAlloc(const char *fallback, const char *split1125, const char *split1080) {
+    Class meta = objc_getMetaClass(fallback);
+    Class target = fuxiPreferredSplitClass(split1125, split1080);
+    if (!meta || !target) return;
+    SEL sel = sel_registerName("allocWithZone:");
+    IMP swap = imp_implementationWithBlock(^id(id cls, void *zone) {
+        (void)cls;
+        ++fuxiAllocSwaps;
+        return ((id (*)(id, SEL, void *))objc_msgSend)((id)target, sel, zone);
+    });
+    Method m = class_getInstanceMethod(meta, sel);
+    if (m && !class_addMethod(meta, sel, swap, method_getTypeEncoding(m))) {
+        unsigned count = 0; BOOL own = NO;
+        Method *list = class_copyMethodList(meta, &count);
+        for (unsigned i = 0; i < count; ++i) if (list[i] == m) own = YES;
+        free(list);
+        if (own) method_setImplementation(m, swap);
+    }
+}
+// Round 14+: inspect the active Split provider's notch/bar geometry for diagnostics.
+static double fuxiNotchW = -1, fuxiNotchH = -1, fuxiBarH = -1, fuxiLead = -1;
+static void fuxiHookSplitGeometry(const char *name) {
+    Class meta = objc_getMetaClass(name);
+    if (!meta) return;
+    SEL notch = sel_registerName("notchSize"), height = sel_registerName("height");
+    Method mn = class_getInstanceMethod(meta, notch), mh = class_getInstanceMethod(meta, height);
+    Method ml = class_getInstanceMethod(meta, sel_registerName("leadingCenteringOffset"));
+    if (ml) fuxiLead = ((double (*)(id, SEL))method_getImplementation(ml))((id)objc_getClass(name), sel_registerName("leadingCenteringOffset"));
+    if (mn) {
+        __block CGSize (*original)(id, SEL) = (CGSize (*)(id, SEL))method_getImplementation(mn);
+        method_setImplementation(mn, imp_implementationWithBlock(^CGSize(id cls) {
+            CGSize size = original(cls, notch);
+            fuxiNotchW = size.width; fuxiNotchH = size.height;
+            return size;
+        }));
+    }
+    if (mh) {
+        __block CGFloat (*original)(id, SEL) = (CGFloat (*)(id, SEL))method_getImplementation(mh);
+        method_setImplementation(mh, imp_implementationWithBlock(^CGFloat(id cls) {
+            CGFloat value = original(cls, height);
+            fuxiBarH = value;
+            return value;
+        }));
+    }
+}
+static void fuxiHookStatusBars(void) {
+    static BOOL allocHooked;
+    static BOOL geometryHooked;
+    if (!geometryHooked && (objc_getClass("STUIStatusBarVisualProvider_Split1125") || objc_getClass("STUIStatusBarVisualProvider_Split1080"))) {
+        geometryHooked = YES;
+        fuxiHookSplitGeometry("STUIStatusBarVisualProvider_Split1125");
+        fuxiHookSplitGeometry("_UIStatusBarVisualProvider_Split1125");
+        fuxiHookSplitGeometry("STUIStatusBarVisualProvider_Split1080");
+        fuxiHookSplitGeometry("_UIStatusBarVisualProvider_Split1080");
+    }
+    if (!allocHooked && objc_getClass("STUIStatusBarVisualProvider_Fallback")) {
+        allocHooked = YES;
+        fuxiHookFallbackAlloc("STUIStatusBarVisualProvider_Fallback", "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+        fuxiHookFallbackAlloc("_UIStatusBarVisualProvider_Fallback", "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
+    }
+    if (!fuxiSubclassHooks) {
+        static const char *const stui[] = {"STUIStatusBarVisualProvider_iOS", "STUIStatusBarVisualProvider_Phone",
+                                           "STUIStatusBarVisualProvider_Split", "STUIStatusBarVisualProvider_DynamicSplit"};
+        static const char *const uikit[] = {"_UIStatusBarVisualProvider_iOS", "_UIStatusBarVisualProvider_Phone",
+                                            "_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider_DynamicSplit"};
+        for (unsigned i = 0; i < 4; ++i) {
+            fuxiHookSubclassPicker(stui[i], "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+            fuxiHookSubclassPicker(uikit[i], "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
+        }
+    }
+    SEL layout = sel_registerName("layoutSubviews");
+    if (!fuxiOriginalSTUILayout && objc_getClass("STUIStatusBar")) {
+        Class c = objc_getClass("STUIStatusBar");
+        Method m = class_getInstanceMethod(c, layout);
+        if (m) {
+            if (class_addMethod(c, layout, (IMP)fuxiSTUILayout, method_getTypeEncoding(m))) fuxiOriginalSTUILayout = (void (*)(id, SEL))method_getImplementation(m);
+            else fuxiOriginalSTUILayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiSTUILayout);
+        }
+    }
+    if (!fuxiOriginalUIKitLayout && objc_getClass("_UIStatusBar")) {
+        Class c = objc_getClass("_UIStatusBar");
+        Method m = class_getInstanceMethod(c, layout);
+        if (m) {
+            if (class_addMethod(c, layout, (IMP)fuxiUIKitLayout, method_getTypeEncoding(m))) fuxiOriginalUIKitLayout = (void (*)(id, SEL))method_getImplementation(m);
+            else fuxiOriginalUIKitLayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiUIKitLayout);
+        }
+    }
+    SEL selector = sel_registerName("_visualProviderClass");
+    if (!fuxiOriginalSTUIProvider) {
+        Method m = class_getInstanceMethod(objc_getClass("STUIStatusBar"), selector);
+        if (m && method_getNumberOfArguments(m) == 2) fuxiOriginalSTUIProvider = (Class (*)(id, SEL))method_setImplementation(m, (IMP)fuxiSTUIProvider);
+    }
+    if (!fuxiOriginalUIKitProvider) {
+        Method m = class_getInstanceMethod(objc_getClass("_UIStatusBar"), selector);
+        if (m && method_getNumberOfArguments(m) == 2) fuxiOriginalUIKitProvider = (Class (*)(id, SEL))method_setImplementation(m, (IMP)fuxiUIKitProvider);
+    }
+}
+// Probe: a parked thread whose name says whether the hooks are in and which provider the frameworks chose; the kernel's stall
+// diagnostics print "fx..." thread names of the watched processes (BootProcessProbe.c).
+#include <pthread.h>
+#include <objc/message.h>
+static void *fuxiStatusBarReport(void *unused) {
+    (void)unused;
+    for (;;) {
+        char name[64];
+        snprintf(name, sizeof name, "fx A%d %s g%d h%.0f l%.0f", fuxiAllocSwaps, fuxiLiveProvider, fuxiNudged, fuxiBarH, fuxiLead);
+        pthread_setname_np(name);
+        sleep(5);
+    }
+    return NULL;
+}
+// Round 15+ brightness: V57AP has an always-on display, so CoreBrightness (in backboardd) moves to its AOD/DisplayOff state when
+// the screen locks and stops sending brightness-nits after wake. Besides answering NO for AOD support, hook BrightnessSystemInternal
+// / BLControl property writes in backboardd to forward slider positions (fuxi-slider) and display power transitions
+// (fuxi-display-power) directly to AppleARMBacklight (FuxiBacklight) via IOKit so brightness stays responsive after lock/wake.
+static int fuxiAodHooks, fuxiAodAsked, fuxiAodWas = -1, fuxiAodEnAsked, fuxiAodEnWas = -1;
+static int fuxiBlPropHooks, fuxiBlCopyHooks, fuxiBlSliders, fuxiBlCopyFixes, fuxiBlOffs, fuxiBlOns;
+static double fuxiLastBrightness = 0.5;
+static BOOL fuxiHasBrightness = NO;
+static BOOL fuxiDisplayOn = YES;
+static unsigned fuxiBlService;
+static int (*fuxiSetCFProp)(unsigned, void *, void *);
+static void fuxiEnsureBacklightService(void) {
+    if (fuxiBlService && fuxiSetCFProp) return;
+    static void *iokit = NULL;
+    if (!iokit) iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    if (!iokit) return;
+    if (!fuxiSetCFProp) fuxiSetCFProp = (int (*)(unsigned, void *, void *))dlsym(iokit, "IORegistryEntrySetCFProperty");
+    auto matching = (void *(*)(const char *))dlsym(iokit, "IOServiceMatching");
+    auto getService = (unsigned (*)(unsigned, void *))dlsym(iokit, "IOServiceGetMatchingService");
+    if (!fuxiSetCFProp || !matching || !getService) return;
+    unsigned svc = getService(0, matching("AppleARMBacklight"));
+    if (svc) fuxiBlService = svc;
+}
+static void fuxiSendBacklightU32(NSString *key, uint32_t value) {
+    fuxiEnsureBacklightService();
+    if (!fuxiBlService || !fuxiSetCFProp) return;
+    NSNumber *num = [NSNumber numberWithUnsignedInt:value];
+    fuxiSetCFProp(fuxiBlService, (__bridge void *)key, (__bridge void *)num);
+}
+static void fuxiSendBacklightDiag(NSString *msg) {
+    static int sent = 0;
+    if (!msg || __atomic_fetch_add(&sent, 1, __ATOMIC_RELAXED) >= 72) return;
+    fuxiEnsureBacklightService();
+    if (!fuxiBlService || !fuxiSetCFProp) return;
+    fuxiSetCFProp(fuxiBlService, (__bridge void *)@"fuxi-bl-diag", (__bridge void *)msg);
+}
+static BOOL fuxiIsBrightnessKey(id keyObj) {
+    if (![keyObj isKindOfClass:[NSString class]]) return NO;
+    NSString *key = (NSString *)keyObj;
+    return [key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
+           [key isEqualToString:@"DisplayBrightnessTarget"] || [key isEqualToString:@"DisplayBrightnessSliderPosition"] ||
+           [key isEqualToString:@"Brightness"] || [key isEqualToString:@"DisplayBrightnessAuto"] ||
+           [key isEqualToString:@"DisplayNitsKey"] || [key isEqualToString:@"DisplayBrightnessNits"];
+}
+static NSString *fuxiDescribeVal(id val) {
+    if (!val) return @"nil";
+    if ([val isKindOfClass:[NSNumber class]]) return [NSString stringWithFormat:@"num(%.3f)", [(NSNumber *)val doubleValue]];
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)val;
+        NSMutableString *s = [NSMutableString stringWithString:@"dict{"];
+        int n = 0;
+        for (id k in d) {
+            if (n++ >= 5) { [s appendString:@".."]; break; }
+            if (n > 1) [s appendString:@","];
+            id v = d[k];
+            if ([v isKindOfClass:[NSNumber class]]) [s appendFormat:@"%@=%.3f", k, [(NSNumber *)v doubleValue]];
+            else [s appendFormat:@"%@=%s", k, object_getClassName(v)];
+        }
+        [s appendString:@"}"];
+        return s;
+    }
+    return [NSString stringWithFormat:@"%s", object_getClassName(val)];
+}
+static id fuxiPatchBrightnessResult(id keyObj, id result, const char *tag) {
+    if (!fuxiIsBrightnessKey(keyObj)) return result;
+    if (fuxiBlOffs > 0) {
+        static int postLogs = 0;
+        if (__atomic_fetch_add(&postLogs, 1, __ATOMIC_RELAXED) < 8)
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"%s %@=%@ on=%d last=%.3f", tag, keyObj, fuxiDescribeVal(result), (int)fuxiDisplayOn, fuxiLastBrightness]);
+    }
+    // Always preserve the user's slider position even when DisplayBrightnessFactor drops to 0 during display sleep:
+    // hardware OLED blanking goes directly through fuxi-display-power, while letting CBDisplayModuleiOS broadcast
+    // Brightness=0.000 at lock leaves Control Center's slider stuck at minimum upon every wake.
+    if (!fuxiHasBrightness || fuxiLastBrightness <= 0.005 || !result)
+        return result;
+    const double nits = 2.0 + 498.0 * fuxiLastBrightness * fuxiLastBrightness * fuxiLastBrightness;
+    if ([result isKindOfClass:[NSNumber class]]) {
+        if ([(NSNumber *)result doubleValue] < 0.001) {
+            ++fuxiBlCopyFixes;
+            NSString *k = (NSString *)keyObj;
+            if ([k containsString:@"Nits"]) return [NSNumber numberWithDouble:nits];
+            return [NSNumber numberWithDouble:fuxiLastBrightness];
+        }
+    } else if ([result isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)result;
+        NSArray *fracKeys = @[@"Brightness", @"DisplayBrightness", @"DisplayBrightnessSliderPosition", @"BrightnessLevel"];
+        NSArray *nitsKeys = @[@"NitsPhysical", @"Nits", @"DisplayBrightnessNits"];
+        BOOL changed = NO;
+        NSMutableDictionary *patched = nil;
+        for (NSString *fk in fracKeys) {
+            id v = dict[fk];
+            if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v doubleValue] < 0.001) {
+                if (!patched) patched = [dict mutableCopy];
+                patched[fk] = [NSNumber numberWithDouble:fuxiLastBrightness];
+                changed = YES;
+            }
+        }
+        for (NSString *nk in nitsKeys) {
+            id v = dict[nk];
+            if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v doubleValue] < 0.001) {
+                if (!patched) patched = [dict mutableCopy];
+                patched[nk] = [NSNumber numberWithDouble:nits];
+                changed = YES;
+            }
+        }
+        if (changed) {
+            ++fuxiBlCopyFixes;
+            return patched;
+        }
+    }
+    return result;
+}
+static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
+    if (![keyObj isKindOfClass:[NSString class]]) return;
+    NSString *key = (NSString *)keyObj;
+    if ([key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
+        [key isEqualToString:@"DisplayBrightnessTarget"]) {
+        double level = -1.0;
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            level = [(NSNumber *)propObj doubleValue];
+        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)propObj;
+            id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"];
+            if ([b isKindOfClass:[NSNumber class]]) level = [(NSNumber *)b doubleValue];
+        }
+        if (level >= 0.0 && level <= 1.0) {
+            fuxiLastBrightness = level;
+            fuxiHasBrightness = YES;
+            uint32_t scaled = (uint32_t)(level * 65535.0 + 0.5);
+            if (scaled > 65535u) scaled = 65535u;
+            ++fuxiBlSliders;
+            fuxiSendBacklightU32(@"fuxi-slider", scaled);
+        }
+    } else if ([key isEqualToString:@"DisplayBrightnessFactor"] || [key isEqualToString:@"DisplayBrightnessFactorWithFade"]) {
+        double factor = -1.0;
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            factor = [(NSNumber *)propObj doubleValue];
+        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)propObj;
+            id f = dict[@"DisplayBrightnessFactor"] ?: dict[@"Factor"];
+            if ([f isKindOfClass:[NSNumber class]]) factor = [(NSNumber *)f doubleValue];
+        }
+        if (factor >= 0.0) {
+            const BOOL on = factor > 0.001;
+            fuxiDisplayOn = on;
+            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+        }
+    } else if ([key isEqualToString:@"DisplayMode"] || [key isEqualToString:@"DisplayPower"] || [key isEqualToString:@"DisplayState"]) {
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            const long long val = [(NSNumber *)propObj longLongValue];
+            const BOOL on = val != 0;
+            fuxiDisplayOn = on;
+            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%lld", key, val]);
+            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+        }
+    } else if ([key hasPrefix:@"Display"] || [key hasPrefix:@"Brightness"] || [key hasPrefix:@"AOD"]) {
+        static int miscLogs = 0;
+        if (__atomic_fetch_add(&miscLogs, 1, __ATOMIC_RELAXED) < 12)
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+    }
+}
+static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, int *was) {
+    Class c = objc_getClass(cls);
+    SEL sel = sel_registerName(name);
+    Method m = c ? class_getInstanceMethod(c, sel) : NULL;
+    if (!m) return;
+    __block BOOL (*original)(id, SEL) = (BOOL (*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self) {
+        *was = original(self, sel);
+        ++*asked;
+        return NO;
+    }));
+    ++fuxiAodHooks;
+}
+static void fuxiHookNotifyMethods(Class cls, const char *clsName) {
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    if (!list) return;
+    NSMutableString *found = [NSMutableString stringWithFormat:@"%s:", clsName];
+    int shown = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        Method m = list[i];
+        SEL sel = method_getName(m);
+        const char *name = sel_getName(sel);
+        if (!name) continue;
+        const BOOL interesting = strstr(name, "notify") || strstr(name, "Notify") || strstr(name, "Notification") ||
+                                 strstr(name, "copyProp") || strstr(name, "Factor") || strstr(name, "DisplayMode");
+        if (interesting && shown++ < 10) [found appendFormat:@" %s", name];
+        const BOOL isNotif = !strncmp(name, "notifyClientsForProperty", 24) ||
+                             !strncmp(name, "sendNotification", 16) ||
+                             !strncmp(name, "notifyPropertyChanged", 21);
+        if (!isNotif) continue;
+        const unsigned int nargs = method_getNumberOfArguments(m);
+        if (nargs != 4 && nargs != 5) continue;
+        char rtype[16] = "", a2[16] = "", a3[16] = "", a4[16] = "";
+        method_getReturnType(m, rtype, sizeof rtype);
+        method_getArgumentType(m, 2, a2, sizeof a2);
+        method_getArgumentType(m, 3, a3, sizeof a3);
+        if (nargs == 5) method_getArgumentType(m, 4, a4, sizeof a4);
+        if (rtype[0] != 'v' || a2[0] != '@' || a3[0] != '@') continue;
+        if (nargs == 4) {
+            __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1) {
+                if (fuxiIsBrightnessKey(arg0)) {
+                    orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif"));
+                } else if (fuxiIsBrightnessKey(arg1)) {
+                    orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif"), arg1);
+                } else {
+                    orig(self, sel, arg0, arg1);
+                }
+            }));
+        } else {
+            if (a4[0] != '@') continue;
+            __block void (*orig)(id, SEL, id, id, id) = (void (*)(id, SEL, id, id, id))method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1, id arg2) {
+                if (fuxiIsBrightnessKey(arg0)) {
+                    orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif3"), arg2);
+                } else if (fuxiIsBrightnessKey(arg1)) {
+                    orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif3"), arg1, arg2);
+                } else {
+                    orig(self, sel, arg0, arg1, arg2);
+                }
+            }));
+        }
+        ++fuxiBlCopyHooks;
+        fuxiSendBacklightDiag([NSString stringWithFormat:@"hooked %s.%s", clsName, name]);
+    }
+    if (shown) fuxiSendBacklightDiag(found);
+    free(list);
+}
+static void fuxiHookBrightnessProps(void) {
+    static BOOL hooked;
+    if (hooked) return;
+    Class bsi = objc_getClass("BrightnessSystemInternal");
+    Class blc = objc_getClass("BLControl");
+    Class cbd = objc_getClass("CBDisplayModuleiOS");
+    if (!bsi && !blc) return;
+    if (bsi) {
+        SEL s3 = sel_registerName("setProperty:forKey:client:");
+        Method m3 = class_getInstanceMethod(bsi, s3);
+        if (m3 && method_getNumberOfArguments(m3) == 5) {
+            __block BOOL (*orig)(id, SEL, id, id, id) = (BOOL (*)(id, SEL, id, id, id))method_getImplementation(m3);
+            method_setImplementation(m3, imp_implementationWithBlock(^BOOL(id self, id prop, id key, id client) {
+                fuxiObserveBrightnessProp(key, prop);
+                return orig(self, s3, prop, key, client);
+            }));
+            ++fuxiBlPropHooks;
+        }
+        SEL s2 = sel_registerName("setProperty:forKey:");
+        Method m2 = class_getInstanceMethod(bsi, s2);
+        if (m2 && method_getNumberOfArguments(m2) == 4) {
+            __block BOOL (*orig)(id, SEL, id, id) = (BOOL (*)(id, SEL, id, id))method_getImplementation(m2);
+            method_setImplementation(m2, imp_implementationWithBlock(^BOOL(id self, id prop, id key) {
+                fuxiObserveBrightnessProp(key, prop);
+                return orig(self, s2, prop, key);
+            }));
+            ++fuxiBlPropHooks;
+        }
+        SEL c3 = sel_registerName("copyPropertyForKey:client:");
+        Method mc3 = class_getInstanceMethod(bsi, c3);
+        if (mc3 && method_getNumberOfArguments(mc3) == 4) {
+            __block void *(*orig)(id, SEL, id, id) = (void *(*)(id, SEL, id, id))method_getImplementation(mc3);
+            method_setImplementation(mc3, imp_implementationWithBlock(^void *(id self, id key, id client) {
+                id obj = (__bridge_transfer id)orig(self, c3, key, client);
+                id patched = fuxiPatchBrightnessResult(key, obj, "copy");
+                return (__bridge_retained void *)patched;
+            }));
+            ++fuxiBlCopyHooks;
+        }
+        SEL c2 = sel_registerName("copyPropertyForKey:");
+        Method mc2 = class_getInstanceMethod(bsi, c2);
+        if (mc2 && method_getNumberOfArguments(mc2) == 3) {
+            __block void *(*orig)(id, SEL, id) = (void *(*)(id, SEL, id))method_getImplementation(mc2);
+            method_setImplementation(mc2, imp_implementationWithBlock(^void *(id self, id key) {
+                id obj = (__bridge_transfer id)orig(self, c2, key);
+                id patched = fuxiPatchBrightnessResult(key, obj, "copy");
+                return (__bridge_retained void *)patched;
+            }));
+            ++fuxiBlCopyHooks;
+        }
+        fuxiHookNotifyMethods(bsi, "BSI");
+    }
+    if (blc) {
+        if (!fuxiBlPropHooks) {
+            SEL sb = sel_registerName("setPropertyWithKey:property:client:");
+            Method mb = class_getInstanceMethod(blc, sb);
+            if (mb && method_getNumberOfArguments(mb) == 5) {
+                __block BOOL (*orig)(id, SEL, id, id, id) = (BOOL (*)(id, SEL, id, id, id))method_getImplementation(mb);
+                method_setImplementation(mb, imp_implementationWithBlock(^BOOL(id self, id key, id prop, id client) {
+                    fuxiObserveBrightnessProp(key, prop);
+                    return orig(self, sb, key, prop, client);
+                }));
+                ++fuxiBlPropHooks;
+            }
+        }
+        SEL cb = sel_registerName("copyPropertyWithKey:client:");
+        Method mcb = class_getInstanceMethod(blc, cb);
+        if (mcb && method_getNumberOfArguments(mcb) == 4) {
+            __block void *(*orig)(id, SEL, id, id) = (void *(*)(id, SEL, id, id))method_getImplementation(mcb);
+            method_setImplementation(mcb, imp_implementationWithBlock(^void *(id self, id key, id client) {
+                id obj = (__bridge_transfer id)orig(self, cb, key, client);
+                id patched = fuxiPatchBrightnessResult(key, obj, "blc-copy");
+                return (__bridge_retained void *)patched;
+            }));
+            ++fuxiBlCopyHooks;
+        }
+        fuxiHookNotifyMethods(blc, "BLC");
+    }
+    if (cbd) fuxiHookNotifyMethods(cbd, "CBD");
+    Class cbdisp = objc_getClass("CBDisplayModule");
+    if (cbdisp) fuxiHookNotifyMethods(cbdisp, "CBDisp");
+    Class cbm = objc_getClass("CBModule");
+    if (cbm) fuxiHookNotifyMethods(cbm, "CBM");
+    if (fuxiBlPropHooks) hooked = YES;
+}
+static void fuxiHookAod(void) {
+    fuxiHookBrightnessProps();
+    static BOOL done;
+    if (done || !objc_getClass("CBAODState")) return;
+    done = YES;
+    fuxiHookBoolGetter("CBAODState", "isAODSupported", &fuxiAodAsked, &fuxiAodWas);
+    fuxiHookBoolGetter("CBAODModule", "aodEnabled", &fuxiAodEnAsked, &fuxiAodEnWas);
+}
+static void *fuxiAodReport(void *unused) {
+    (void)unused;
+    for (;;) {
+        char name[64];
+        snprintf(name, sizeof name, "fx bl h%d/%d/%d sl%d f%d p%d/%d",
+                 fuxiAodHooks, fuxiBlPropHooks, fuxiBlCopyHooks, fuxiBlSliders, fuxiBlCopyFixes, fuxiBlOffs, fuxiBlOns);
+        pthread_setname_np(name);
+        sleep(5);
+    }
+    return NULL;
+}
+static void (*fuxiOrigMetalLayerSetPF)(id, SEL, NSUInteger);
+static void fuxiMetalLayerSetPF(id self, SEL cmd, NSUInteger pf) {
+    // AdrenoMetal reports supportsExtendedXR10Formats=NO; map Apple-proprietary XR10 extended-range
+    // formats (BGRA10_XR=552, BGRA10_XR_sRGB=553, BGR10_XR=554, BGR10_XR_sRGB=555) to RGBA16Float (115),
+    // which both QuartzCore and AdrenoMetal support natively, preventing Weather's CAMetalLayerInvalid crash.
+    if (pf >= 552 && pf <= 555) pf = 115;
+    fuxiOrigMetalLayerSetPF(self, cmd, pf);
+}
+static void fuxiHookMetalLayer(void) {
+    if (fuxiOrigMetalLayerSetPF) return;
+    Class cls = objc_getClass("CAMetalLayer");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("setPixelFormat:"));
+    if (m && method_getNumberOfArguments(m) == 3) {
+        fuxiOrigMetalLayerSetPF = (void (*)(id, SEL, NSUInteger))method_setImplementation(m, (IMP)fuxiMetalLayerSetPF);
+    }
+}
+static id (*fuxiOrigHdrMetalCtxInit)(id, SEL);
+static id fuxiHdrMetalCtxInit(id self, SEL cmd) {
+    // ImageIO's HDRImageConverter_Metal only skips Metal when [MTLDevice name] contains
+    // "Paravirtual" or "Intel" (neither supports argument buffers). On AdrenoMetal,
+    // MTLArgumentEncoder is unimplemented so constantDataAtIndex:3 returns NULL -> SIGSEGV
+    // (far=0x20) on HDR/GainMap/HEIC thumbnails in Files/Photos. Returning nil from
+    // -[HDRMetalContext init] triggers ImageIO's built-in SIMD CPU fallback cleanly.
+    (void)cmd;
+    if (self) CFRelease((__bridge CFTypeRef)self);
+    return nil;
+}
+static void fuxiHookImageIOHdr(void) {
+    if (fuxiOrigHdrMetalCtxInit) return;
+    Class cls = objc_getClass("HDRMetalContext");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("init"));
+    if (m && method_getNumberOfArguments(m) == 2) {
+        fuxiOrigHdrMetalCtxInit = (id (*)(id, SEL))method_setImplementation(m, (IMP)fuxiHdrMetalCtxInit);
+    }
+}
+__attribute__((constructor)) static void fuxiStatusBarLayout(void) {
+    fuxiHookMetalLayer();
+    fuxiHookImageIOHdr();
+    if (!strcmp(getprogname(), "backboardd")) {
+        fuxiHookAod();
+        for (int i = 1; i <= 20; ++i)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookAod(); });
+        pthread_t thread;
+        if (!pthread_create(&thread, NULL, fuxiAodReport, NULL)) pthread_detach(thread);
+    }
+    if (!strcmp(getprogname(), "SpringBoard") || !strcmp(getprogname(), "Preferences")) {
+        pthread_t thread;
+        if (!pthread_create(&thread, NULL, fuxiStatusBarReport, NULL)) pthread_detach(thread);
+    }
+    fuxiHookStatusBars();
+    // StatusKitUI / ImageIO may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
+    for (int i = 1; i <= 5; ++i)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); fuxiHookImageIOHdr(); });
+}
+'''
+    return source
+
+
+APPSYNC_OS_ASSETS = (
+    ('usr/libexec/installd', False),
+    ('System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+     'com.apple.MobileInstallationHelperService.xpc', True),
+    ('System/Library/CoreServices/SpringBoard.app', True),
+)
+APPSYNC_REQUIRED_FILES = (
+    'usr/libexec/installd',
+    'System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+    'com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService',
+    'System/Library/CoreServices/SpringBoard.app/SpringBoard',
+)
+
+
+def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, appsync_dest, keep_dmg, mod, work):
+    need_launchd = launchd_dest is not None and not launchd_dest.is_file()
+    need_bt = bluetoothd_dest is not None and not bluetoothd_dest.is_file()
+    need_bt_audio = bt_audio_dest is not None and not (bt_audio_dest / 'Info.plist').is_file()
+    need_appsync = appsync_dest is not None and any(not (appsync_dest / rel).is_file() for rel in APPSYNC_REQUIRED_FILES)
+    if not (need_launchd or need_bt or need_bt_audio or need_appsync):
+        return
+    sys.path.insert(0, str(unixnu / 'scripts'))
+    from unixnu.cli import parser as cli_parser
+    from unixnu.config import Context
+    from unixnu.ipsw import Ipsw
+
+    cli = cli_parser().parse_args(['build', 'kernel', '--os', os_profile, '-D', str(device)])
+    ctx = Context(cli)
+    os_dmg = Ipsw(ctx).disk_image('OS')
+    aea = os_dmg.with_suffix(os_dmg.suffix + '.aea')
+    if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+        aea.unlink()
+    try:
+        mount_work = work / 'os-assets-mount'
+        mount_work.mkdir(parents=True, exist_ok=True)
+        with mod.os_mount(os_dmg, mount_work) as mount:
+            if need_launchd:
+                src = mount / 'System/Library/xpc/launchd.plist'
+                if not src.is_file():
+                    raise SystemExit(f'Missing System/Library/xpc/launchd.plist in mounted OS image {mount}')
+                launchd_dest.parent.mkdir(parents=True, exist_ok=True)
+                launchd_dest.write_bytes(src.read_bytes())
+            if need_bt:
+                src = mount / 'usr/sbin/bluetoothd'
+                if not src.is_file():
+                    raise SystemExit(f'Missing usr/sbin/bluetoothd in mounted OS image {mount}')
+                bluetoothd_dest.parent.mkdir(parents=True, exist_ok=True)
+                bluetoothd_dest.write_bytes(src.read_bytes())
+            if need_bt_audio:
+                src = mount / 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'
+                if not src.is_dir():
+                    raise SystemExit(f'Missing System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver in {mount}')
+                if bt_audio_dest.exists():
+                    shutil.rmtree(bt_audio_dest)
+                bt_audio_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, bt_audio_dest, symlinks=True)
+            if need_appsync:
+                for rel, is_dir in APPSYNC_OS_ASSETS:
+                    src = mount / rel
+                    dst = appsync_dest / rel
+                    if is_dir:
+                        if not src.is_dir():
+                            raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
+                        if dst.exists():
+                            shutil.rmtree(dst)
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(src, dst)
+                    else:
+                        if not src.is_file():
+                            raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
+    finally:
+        if not keep_dmg and os_dmg.is_file():
+            os_dmg.unlink()
 
 
 def main():
@@ -206,8 +976,24 @@ def main():
     parser.add_argument('--output-addon', type=Path, required=True, help='Output NGPUADD2 gpuaddon.bin path')
     parser.add_argument('--output-trust', type=Path, required=True, help='Output owner trust bundle path')
     parser.add_argument('--target', choices=('ios27', 'ios', 'macos27'), default='ios27')
+    parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
+    parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver (+ system BTAudioHALPlugin.driver) under audio/')
+    parser.add_argument('--camera', action='store_true', help='Bundle signed ISP.mediacapture under camera/MediaCapture/')
+    parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
+    parser.add_argument('--appsync', action='store_true', help='Bundle UniXNU AppSync (UniXNUAppSync.dylib, libunixnu-ldid.dylib, patched installd/helper/SpringBoard)')
+    parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ optional Absinthe relay config / fuxi-fpengine)')
+    parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] for libFuxiAppleID.dylib')
+    parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine binary')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
+    parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
+    parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
+    parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
+    parser.add_argument('--os-bt-audio-plugin', type=Path, default=None, help='Cached original BTAudioHALPlugin.driver directory path')
+    parser.add_argument('--os-appsync-root', type=Path, default=None, help='Cached original OS assets root for AppSync (installd, helper, SpringBoard)')
+    parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting OS assets')
     args = parser.parse_args()
 
+    device = Path(__file__).resolve().parents[1]
     unixnu = args.unixnu.expanduser().resolve()
     apple_trust = args.apple_trust.expanduser().resolve()
     out_addon = args.output_addon.expanduser().resolve()
@@ -238,11 +1024,173 @@ def main():
         if args.target in ('ios', 'ios27'):
             if frontend.is_file():
                 text = frontend.read_text()
+                updated = text
                 old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
                 new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
-                if old in text:
+                if old in updated:
+                    updated = updated.replace(old, new, 1)
+                # Apple <Metal/MTLLibrary.h> declares MTLFunctionConstant.required without getter=isRequired;
+                # Weather (com.apple.weather) and Metal shader introspection invoke -[MTLFunctionConstant required].
+                old_fc = (
+                    '@property(nonatomic,getter=isRequired) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '@end'
+                )
+                new_fc = (
+                    '@property(nonatomic) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '-(BOOL)isRequired {return _required;}\n'
+                    '@end'
+                )
+                if old_fc in updated:
+                    updated = updated.replace(old_fc, new_fc, 1)
+                # CoreImage +[CIKernel kernelWithString:fromMetalLibraryData:] (used by PortraitFilters in
+                # cameracaptured PrewarmThreadSafeSBPs) calls [[fn returnType] dataType] on stub NBFunction
+                # objects that lack AIR reflection metadata. NBObject's fallback returns nil -> dataType 0
+                # (MTLDataTypeNone), which CoreImage treats as a valid 0-arg reflection and then traps with
+                # brk #1 in CIKernelReflection::consolidate against the 2-arg CIKL reflection. Returning an
+                # invalid MTLDataType (0xffff) causes CIKernelReflection::parse to return false cleanly so
+                # CoreImage falls back to the CIKL string reflection without crashing.
+                old_fn_end = (
+                    '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+                    '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+                    '@end'
+                )
+                new_fn_end = (
+                    '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+                    '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+                    '- (id)returnType {\n'
+                    ' static id unknown;\n'
+                    ' static dispatch_once_t once;\n'
+                    ' dispatch_once(&once,^{unknown=[NSClassFromString(@"NBFunctionUnknownReturnType") new];});\n'
+                    ' return unknown;\n'
+                    '}\n'
+                    '@end\n'
+                    '@interface NBFunctionUnknownReturnType : MTLType\n'
+                    '@end\n'
+                    '@implementation NBFunctionUnknownReturnType\n'
+                    '- (MTLDataType)dataType {return (MTLDataType)0xffff;}\n'
+                    '@end'
+                )
+                if old_fn_end in updated:
+                    updated = updated.replace(old_fn_end, new_fn_end, 1)
+                # Map Apple-proprietary XR10 extended-range pixel formats (BGRA10_XR=552..BGR10_XR_sRGB=555)
+                # to MTLPixelFormatRGBA16Float (115) for non-compositor apps (e.g. Weather) on standalone
+                # textures and render pipelines to match the downgraded CAMetalLayer drawable format.
+                # Do NOT remap inside textureDescriptor() globally: metal2vulkan-runtime natively supports
+                # 4bpp BGR10_XR (554/555) and 2-plane 'b3a8' IOSurfaces, and rewriting 554/555 -> 115 (8bpp)
+                # breaks IOSurface stride/format matching in backboardd.
+                old_tex_new = (
+                    '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                    ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;'
+                )
+                new_tex_new = (
+                    '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                    ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+                    ' if(!isRenderServer() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
+                )
+                if old_tex_new in updated:
+                    updated = updated.replace(old_tex_new, new_tex_new, 1)
+                old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
+                new_rp_col = (
+                    '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
+                    '  if(!isRenderServer() && fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
+                    '  p->colors[i]={fuxiPf,(uint64_t)a.writeMask,'
+                )
+                if old_rp_col in updated:
+                    updated = updated.replace(old_rp_col, new_rp_col, 1)
+                # Fix permanent MTLCommandQueue FIFO deadlock in backboardd when a command buffer is
+                # enqueued (QuartzCore calls [cb enqueue] on every CB) and then refused locally
+                # (self.encodeFailure != nil). metal2vulkan-runtime::WorkState::enqueue() pushes a strong
+                # Arc<CbInner> with pending=None into fifo.entries, and CommandBuffer has no Drop impl to
+                # unqueue it; when -[NBCommandBuffer submit] skips nmb_command_buffer_commit() and calls
+                # nmb_command_buffer_release(), the uncommitted entry stays at the FIFO head forever and
+                # permanently wedges every subsequent waitUntilScheduled() on that queue.
+                # Keeping enqueue state in ObjC (while still running encodeDrain()) lets WorkState::commit()
+                # push only valid committed CBs atomically, and ensures refused/abandoned CBs drop cleanly.
+                old_cb_props = '@property(atomic) BOOL committed,failedLocally;'
+                new_cb_props = '@property(atomic) BOOL committed,failedLocally,fuxiEnqueued;'
+                if old_cb_props in updated:
+                    updated = updated.replace(old_cb_props, new_cb_props, 1)
+                old_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}'
+                )
+                new_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){\n'
+                    '  self.encodeFailure=what;\n'
+                    '  NBLOG(@"native-metal: command buffer refused: %@",what);\n'
+                    '  static std::atomic<uint32_t> fuxiRefuseCount{0};\n'
+                    '  const uint32_t n=fuxiRefuseCount.fetch_add(1,std::memory_order_relaxed)+1;\n'
+                    '  if(n<=16 || (n%64)==0)os_log_error(OS_LOG_DEFAULT,"[fuxi-metal-refuse] %s #%u: %{public}s",getprogname(),n,what.UTF8String?:"?");\n'
+                    ' }'
+                )
+                if old_cb_refuse in updated:
+                    updated = updated.replace(old_cb_refuse, new_cb_refuse, 1)
+                old_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;'
+                )
+                new_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;\n'
+                    ' if(!self.committed && self.fuxiEnqueued)return MTLCommandBufferStatusEnqueued;'
+                )
+                if old_cb_status in updated:
+                    updated = updated.replace(old_cb_status, new_cb_status, 1)
+                old_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' if(!nmb_command_buffer_enqueue(_handle))[self refuse:[@"enqueue: " stringByAppendingString:lastError()]];\n'
+                    '}'
+                )
+                new_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' self.fuxiEnqueued=YES;\n'
+                    '}'
+                )
+                if old_cb_enqueue in updated:
+                    updated = updated.replace(old_cb_enqueue, new_cb_enqueue, 1)
+                # ImageIO's -[HDRMetalContext init] triggers dlopen(NativeAdrenoMetalPlugin) via
+                # MTLCreateSystemDefaultDevice() while the first init call is already on the stack,
+                # so swizzling -[HDRMetalContext init] inside our plugin constructor is too late for
+                # that first call. Immediately afterward, -[HDRMetalContext init] loads ImageIO's
+                # archive.metallib via newBinaryArchiveWithDescriptor:error: (and/or newLibraryWithFile:).
+                # AdrenoMetal lacks MTLArgumentEncoder (causing constantDataAtIndex:3 -> NULL ->
+                # SIGSEGV far=0x20 at ImageIO+0x107650 in Files/Photos). Rejecting ImageIO.framework's
+                # binary archive / metallib here makes even the very first -[HDRMetalContext init]
+                # return nil cleanly and fall back to ImageIO's built-in SIMD CPU converter.
+                old_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                new_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' if(path && [path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                if old_lib_file in updated:
+                    updated = updated.replace(old_lib_file, new_lib_file, 1)
+                old_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}'
+                )
+                new_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}\n'
+                    ' if(d.url && d.url.path && [d.url.path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}'
+                )
+                if old_bin_arch in updated:
+                    updated = updated.replace(old_bin_arch, new_bin_arch, 1)
+                if updated != text:
                     restores.append((frontend, text))
-                    frontend.write_text(text.replace(old, new, 1))
+                    frontend.write_text(updated)
             if plugin_mm.is_file():
                 text = plugin_mm.read_text()
                 old_qc = (
@@ -267,8 +1215,31 @@ def main():
     finally:
         for path, original in restores:
             path.write_text(original)
+    wifi_report = None
+    wifi_cache_report = None
+    audio_report = None
+    bluetooth_report = None
+    appsync_report = None
+    appleid_report = None
+    camera_report = None
+    system_bundles = ()
+    system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
+        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
+        need_bt_audio = args.target != 'macos27' and args.audio
+        need_appsync = args.target != 'macos27' and args.appsync
+        plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
+                      if need_launchd else None)
+        bluetoothd_path = ((args.os_bluetoothd.expanduser().resolve() if args.os_bluetoothd else (work / 'os-bluetoothd'))
+                           if args.bluetooth else None)
+        bt_audio_path = ((args.os_bt_audio_plugin.expanduser().resolve() if args.os_bt_audio_plugin else (work / 'BTAudioHALPlugin.driver'))
+                         if need_bt_audio else None)
+        appsync_os_root = ((args.os_appsync_root.expanduser().resolve() if args.os_appsync_root else (work / 'os-appsync'))
+                           if need_appsync else None)
+        if need_launchd or args.bluetooth or need_bt_audio or need_appsync:
+            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, appsync_os_root, args.keep_dmg, mod, work)
+
         candidate_addon = work / 'gpuaddon.bin'
         subprocess.run(
             [sys.executable, str(unixnu / 'scripts/make-gpu-addon.py'), '--publish', '--no-daemon', str(candidate_addon)],
@@ -276,7 +1247,191 @@ def main():
             env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
             check=True,
         )
-        hashes = mod.addon_hashes(candidate_addon, work / 'addon')
+        if args.audio:
+            audio_dir = work / 'audio'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-audio-hal.py'), str(audio_dir), args.target],
+                cwd=device,
+                check=True,
+            )
+            audio_report = json.loads((audio_dir / 'report.json').read_text())
+            audio_prefix = 'Library/Audio/Plug-Ins/HAL/ShengAudio.driver' if args.target == 'macos27' else 'audio/ShengAudio.driver'
+            audio_bundles = [audio_prefix, str(audio_dir / 'ShengAudio.driver')]
+            if bt_audio_path is not None:
+                audio_bundles += ['audio/BTAudioHALPlugin.driver', str(bt_audio_path)]
+                system_bundles = ('BTAudioHALPlugin.driver',)
+            audio_addon = work / 'gpuaddon-audio.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(audio_addon), *audio_bundles],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = audio_addon
+        if args.camera and args.target != 'macos27':
+            camera_dir = work / 'camera'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-camera-hal.py'), str(camera_dir), args.target],
+                cwd=device,
+                check=True,
+            )
+            camera_report = json.loads((camera_dir / 'report.json').read_text())
+            camera_dirs = []
+            for prefix, relative in camera_report.get('directories', {}).items():
+                camera_dirs += [prefix, str(camera_dir / relative)]
+            if camera_dirs:
+                camera_addon = work / 'gpuaddon-camera.bin'
+                subprocess.run(
+                    [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                     str(candidate_addon), str(camera_addon), *camera_dirs],
+                    cwd=unixnu,
+                    check=True,
+                )
+                candidate_addon = camera_addon
+        if args.bluetooth:
+            bt_dir = work / 'bluetooth'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-bluetooth-userspace.py'),
+                 str(bt_dir), args.target, '--unixnu', str(unixnu), '--bluetoothd', str(bluetoothd_path)],
+                cwd=device,
+                check=True,
+            )
+            bluetooth_report = json.loads((bt_dir / 'report.json').read_text())
+            bt_dirs = []
+            for prefix, relative in bluetooth_report['directories'].items():
+                bt_dirs += [prefix, str(bt_dir / relative)]
+            bt_addon = work / 'gpuaddon-bluetooth.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(bt_addon), *bt_dirs],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = bt_addon
+        bt_job_overrides = bluetooth_report.get('launchd_job_overrides') if bluetooth_report else None
+        appleid_daemons_dir = None
+        if args.appleid and args.target != 'macos27':
+            appleid_dir = work / 'appleid'
+            appleid_cmd = [
+                sys.executable, str(device / 'scripts/build-appleid-userspace.py'),
+                str(appleid_dir), args.target,
+            ]
+            if args.absinthe_relay:
+                appleid_cmd += ['--absinthe-relay', args.absinthe_relay]
+            if args.fpengine_bin is not None:
+                appleid_cmd += ['--fpengine-bin', str(args.fpengine_bin)]
+            if args.fp_engines_dir is not None:
+                appleid_cmd += ['--fp-engines-dir', str(args.fp_engines_dir)]
+            subprocess.run(appleid_cmd, cwd=device, check=True)
+            appleid_report = json.loads((appleid_dir / 'report.json').read_text())
+            appleid_dirs = []
+            for prefix, relative in appleid_report.get('directories', {}).items():
+                appleid_dirs += [prefix, str(appleid_dir / relative)]
+            if appleid_dirs:
+                appleid_addon = work / 'gpuaddon-appleid.bin'
+                subprocess.run(
+                    [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                     str(candidate_addon), str(appleid_addon), *appleid_dirs],
+                    cwd=unixnu,
+                    check=True,
+                )
+                candidate_addon = appleid_addon
+            if (appleid_dir / 'daemons').is_dir():
+                appleid_daemons_dir = appleid_dir / 'daemons'
+        if args.wifi:
+            wifi_dir = work / 'wifi'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-wifi-userspace.py'),
+                 str(wifi_dir), args.target, '--unixnu', str(unixnu)],
+                cwd=device,
+                check=True,
+            )
+            wifi_report = json.loads((wifi_dir / 'report.json').read_text())
+            if appleid_daemons_dir is not None:
+                for plist_file in sorted(appleid_daemons_dir.glob('*.plist')):
+                    shutil.copy2(plist_file, wifi_dir / 'daemons' / plist_file.name)
+            extra = []
+            if wifi_report.get('firmware_prefix'):
+                extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
+            if args.target != 'macos27':
+                # CoreImage inside cameracaptured (PrewarmThreadSafeSBPs -> PortraitFilters / CCPortrait)
+                # compiles CIKL fallback kernels on CI::MetalContext (CoreImage+0x1a82c SIGSEGV) and
+                # prewarms CCPortrait SDOF (UniLibrary.m assert self.coreImageLibrary when CI Metal is
+                # disabled). Setting both CI_ENABLE_METAL_GPU=0 and CI_SKIP_PREWARMING_SDOF_RENDERING=1
+                # on com.apple.cameracaptured skips both while keeping Metal enabled for Camera.app/backboardd.
+                launchd_job_env = (
+                    {'com.apple.cameracaptured': {
+                        'CI_ENABLE_METAL_GPU': '0',
+                        'CI_SKIP_PREWARMING_SDOF_RENDERING': '1',
+                    }}
+                    if args.camera else None
+                )
+                wifi_cache_report = mod.merge_launchd_cache(
+                    plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
+                    launchd_job_env, bt_job_overrides,
+                )
+                wifi_cache_report.update(mod.sign_launchd_cache(wifi_dir / 'xpc/launchd.plist'))
+                extra += ['xpc', str(wifi_dir / 'xpc')]
+            combined_addon = work / 'gpuaddon-wifi.bin'
+            bin_prefix = 'bin' if args.target == 'macos27' else 'wifi-bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(combined_addon),
+                 bin_prefix, str(wifi_dir / 'bin'),
+                 'etc/wifi', str(wifi_dir / 'etc/wifi'),
+                 wifi_report.get('daemons_prefix', 'daemons'), str(wifi_dir / 'daemons'),
+                 *extra],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = combined_addon
+        elif args.target != 'macos27' and (bt_job_overrides or args.camera):
+            empty_daemons = work / 'empty-daemons'
+            empty_daemons.mkdir(exist_ok=True)
+            bt_xpc = work / 'bt-xpc/launchd.plist'
+            launchd_job_env = (
+                {'com.apple.cameracaptured': {
+                    'CI_ENABLE_METAL_GPU': '0',
+                    'CI_SKIP_PREWARMING_SDOF_RENDERING': '1',
+                }}
+                if args.camera else None
+            )
+            wifi_cache_report = mod.merge_launchd_cache(plist_path, empty_daemons, bt_xpc, launchd_job_env, bt_job_overrides)
+            wifi_cache_report.update(mod.sign_launchd_cache(bt_xpc))
+            bt_cache_addon = work / 'gpuaddon-bt-cache.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(bt_cache_addon), 'xpc', str(bt_xpc.parent)],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = bt_cache_addon
+        if need_appsync:
+            appsync_dir = work / 'appsync'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-appsync.py'),
+                 '--unixnu', str(unixnu), '--os-root', str(appsync_os_root), '--output', str(appsync_dir)],
+                cwd=device,
+                check=True,
+            )
+            appsync_report = json.loads((appsync_dir / 'report.json').read_text())
+            appsync_dirs = []
+            for prefix, relative in appsync_report['directories'].items():
+                appsync_dirs += [prefix, str(appsync_dir / relative)]
+            appsync_addon = work / 'gpuaddon-appsync.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(appsync_addon), *appsync_dirs],
+                cwd=unixnu,
+                check=True,
+            )
+            system_executables.update(appsync_report.get('system_executables', {}))
+            candidate_addon = appsync_addon
+        hashes = mod.addon_hashes(
+            candidate_addon, work / 'addon',
+            system_bundles=system_bundles,
+            system_executables=system_executables or None,
+        )
         if not hashes:
             raise SystemExit('No verified executable CDHashes extracted from GPU addon')
         candidate_trust = work / 'owner-trust.bundle'
@@ -296,8 +1451,22 @@ def main():
         'owner_trust': str(out_trust),
         'cdhashes': hashes,
     }
+    if wifi_report is not None:
+        report['wifi'] = wifi_report
+    if wifi_cache_report is not None:
+        report['wifi_launchd_cache'] = wifi_cache_report
+    if audio_report is not None:
+        report['audio_hal'] = audio_report
+    if bluetooth_report is not None:
+        report['bluetooth'] = bluetooth_report
+    if appsync_report is not None:
+        report['appsync'] = appsync_report
+    if appleid_report is not None:
+        report['appleid'] = appleid_report
+    if camera_report is not None:
+        report['camera_hal'] = camera_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'PASS: fuxi GPU addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
+    print(f'PASS: fuxi GPU+WiFi+Audio+BT+AppSync addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,149 @@
+native-union-statfs-fsid.patch rewrites statfs/getfsstat f_fsid for the SystemCryptex
+MNT_UNION layer over "/" to the underlying MNT_ROOTFS volume's f_fsid, while leaving
+stat(2), getattrlist(2) (ATTR_CMN_DEVID / ATTR_CMN_FSID), and getfsstat's duplicate
+"/" entry untouched. As a result, getattrlist("/") returns the SystemCryptex f_fsid
+which no longer appears in getfsstat(), causing CoreServicesInternal's getmntinfo_r_np
+volume lookup to return ENOENT (NSCocoaErrorDomain Code=4) for file:///. DesktopServicesPriv
+then stores a NULL root URL and NULL root TNode inside dispatch_once, and Files.app
+crashes with SIGSEGV (far=0x10) on its first TNode lookup.
+
+Keep stat(2), getattrlist(2), and getfsstat(2) consistent with native-union-statfs-fsid.patch
+on !XNU_TARGET_OS_OSX while leaving statfs(2)/fstatfs(2) MNT_UNION flags intact for opendir.
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -13504,3 +13504,23 @@
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+ }
++
++#if !XNU_TARGET_OS_OSX
++/*
++ * Match native-union-statfs-fsid.patch: the SystemCryptex MNT_UNION layer mounted over
++ * the root volume's "/" reports the underlying MNT_ROOTFS volume's f_fsid everywhere a
++ * device ID or fsid leaves the kernel, so CoreServicesInternal (CFURLCreateFileReferenceURL)
++ * finds "/" in getfsstat instead of failing with ENOENT and leaving DesktopServicesPriv's
++ * root TNode NULL (Files.app SIGSEGV at far=0x10).
++ */
++mount_t fuxi_union_root_fsid_mount(mount_t mp);
++mount_t
++fuxi_union_root_fsid_mount(mount_t mp)
++{
++	if (mp != NULL && (mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP &&
++	    (mp->mnt_vnodecovered->v_flag & VROOT) && (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
++		return mp->mnt_vnodecovered->v_mount;
++	}
++	return mp;
++}
++#endif /* !XNU_TARGET_OS_OSX */
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3748,6 +3748,13 @@
+  *	vfs_update_vfsstat:???
+  *	munge_statfs:EFAULT
+  */
++#if !XNU_TARGET_OS_OSX
++extern mount_t fuxi_union_root_fsid_mount(mount_t mp);
++#define FUXI_UNION_ROOT_FSID_MOUNT(mp) fuxi_union_root_fsid_mount(mp)
++#else
++#define FUXI_UNION_ROOT_FSID_MOUNT(mp) (mp)
++#endif
++
+ /* ARGSUSED */
+ int
+ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+@@ -3982,6 +3989,10 @@
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++	/* Avoid exposing a duplicate "/" entry with colliding f_fsid in getfsstat. */
++	if (FUXI_UNION_ROOT_FSID_MOUNT(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4165,6 +4176,10 @@
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++	/* Avoid exposing a duplicate "/" entry with colliding f_fsid in getfsstat64. */
++	if (FUXI_UNION_ROOT_FSID_MOUNT(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -110,6 +110,9 @@
+ 
+ #include <IOKit/IOBSD.h>
+ #include <libkern/section_keywords.h>
++#if !XNU_TARGET_OS_OSX
++extern mount_t fuxi_union_root_fsid_mount(mount_t mp);
++#endif
+ 
+ static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
+ static int vn_ioctl(struct fileproc *fp, u_long com, caddr_t data,
+@@ -1591,7 +1594,18 @@
+ 	} else {
+ 		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
++	}
++#if !XNU_TARGET_OS_OSX
++	/* Match native-union-statfs-fsid.patch: upper root union reports lower MNT_ROOTFS dev_t. */
++	if (fuxi_union_root_fsid_mount(vp->v_mount) != vp->v_mount) {
++		dev_t root_dev = fuxi_union_root_fsid_mount(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		if (isstat64 != 0) {
++			sb64->st_dev = root_dev;
++		} else {
++			sb->st_dev = root_dev;
++		}
+ 	}
++#endif /* !XNU_TARGET_OS_OSX */
+ 	mode = va.va_mode;
+ 	switch (vp->v_type) {
+ 	case VREG:
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -237,6 +237,13 @@
+ 	attrlist_pack_variable2(ab, source, count, NULL, 0);
+ }
+ 
++#if !XNU_TARGET_OS_OSX
++extern mount_t fuxi_union_root_fsid_mount(mount_t mp);
++#define FUXI_UNION_ROOT_FSID_MOUNT(mp) fuxi_union_root_fsid_mount(mp)
++#else
++#define FUXI_UNION_ROOT_FSID_MOUNT(mp) (mp)
++#endif
++
+ /*
+  * Attempt to pack a string. This is a special case of a variable width attribute.
+  *
+@@ -1769,6 +1776,12 @@
+ 			ATTR_PACK4((*abp),
+-			    mp->mnt_vfsstat.f_fsid.val[0]);
++			    FUXI_UNION_ROOT_FSID_MOUNT(mp)->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
++#if !XNU_TARGET_OS_OSX
++		} else if (vp && fuxi_union_root_fsid_mount(vp->v_mount) != vp->v_mount) {
++			/* Match native-union-statfs-fsid.patch for upper root union files. */
++			ATTR_PACK4((*abp), fuxi_union_root_fsid_mount(vp->v_mount)->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
++#endif
+ 		} else if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+@@ -1788,6 +1801,11 @@
+ 			ATTR_PACK8((*abp),
+-			    mp->mnt_vfsstat.f_fsid);
++			    FUXI_UNION_ROOT_FSID_MOUNT(mp)->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
++#if !XNU_TARGET_OS_OSX
++		} else if (vp && fuxi_union_root_fsid_mount(vp->v_mount) != vp->v_mount) {
++			ATTR_PACK8((*abp), fuxi_union_root_fsid_mount(vp->v_mount)->mnt_vfsstat.f_fsid);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
++#endif
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;

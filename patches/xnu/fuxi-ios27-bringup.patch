@@ -718,7 +718,7 @@ index 29d7dbe..af797d0 100644
  	}
 +#ifdef MACH_BSD
 +	/* Processes whose exceptions are dumped: launchd, plus the comma-separated names in exc-name. */
-+	char sheng_exc_names[96] = "backboardd,SpringBoard,chronod,liveactivitiesd";
++	char sheng_exc_names[128] = "backboardd,SpringBoard,chronod,liveactivitiesd,audiomxd,mediaplaybackd,cameracaptured,Camera,Files,Weather";
 +	PE_parse_boot_argn("exc-name", sheng_exc_names, sizeof(sheng_exc_names));
 +	bool sheng_exc_match = false;
 +	if (get_bsdtask_info(task)) {

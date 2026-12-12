@@ -53,6 +53,8 @@ volatile uint32_t native_thermal_lmh[3][8];
 volatile int32_t native_thermal_limit[3][8];
 // Idle time of a CPU since boot in mach units (the kernel helper the governor uses).
 uint64_t sheng_cpu_idle_mach(int cpu);
+extern volatile uint32_t sheng_thermal_pressure_level;
+void sheng_thermal_level_tick(void);
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
@@ -191,13 +193,22 @@ void publishBoostSnapshot(uint32_t sampleCount) {
         gBoostSnap.cpu_mc[d] = native_thermal_now[THERMAL_GROUP_CPU_D0 + d];
         gBoostSnap.lmh_pending[d] = native_thermal_lmh[d][7];
     }
+    gBoostSnap.gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
+    gBoostSnap.mem_mc = native_thermal_mc[1][9];
+    gBoostSnap.pressure_level = __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE);
     IOLockUnlock(gBoostLock);
 }
 
 void samplerThread(void *, wait_result_t) {
+    unsigned tickAccumMs = 500u;
     for (;;) {
         IOSleep(gPeriodMs);
         sheng_thermal_sample();
+        tickAccumMs += gPeriodMs;
+        if (tickAccumMs >= 500u) {
+            tickAccumMs = 0u;
+            sheng_thermal_level_tick();
+        }
     }
 }
 
@@ -230,10 +241,11 @@ extern "C" void sheng_thermal_probe(void) {
     unsigned mode = 0, periodMs = 0, cpufreqBoost = 0;
     const bool hasThermal = PE_parse_boot_argn("thermal", &mode, sizeof(mode)) != 0;
     PE_parse_boot_argn("thermal-ms", &periodMs, sizeof(periodMs));
-    if (!hasThermal && PE_parse_boot_argn("cpufreq-boost", &cpufreqBoost, sizeof(cpufreqBoost)) && cpufreqBoost) {
+    if (!hasThermal && PE_parse_boot_argn("cpufreq-boost", &cpufreqBoost, sizeof(cpufreqBoost)) && cpufreqBoost)
         mode = 1;
-        if (!periodMs) periodMs = 200;
-    }
+    // Always run periodic TSENS sampling when thermal=1 so live temperature monitoring and cpufreq thermal gating stay active
+    // even without an explicit thermal-ms boot argument.
+    if (mode && !periodMs) periodMs = 200;
     if (!mode || gReady || native_thermal_info[0]) return;
     native_thermal_info[2] = (mode & 0xff) | periodMs << 8;
     for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {

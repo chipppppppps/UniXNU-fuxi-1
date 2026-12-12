@@ -3,6 +3,7 @@
 // the Built-In / DisplayIntegrated / PrimaryUsagePage(0x0d) / PrimaryUsage(4) digitizer properties
 // expected by iOS 27 backboardd.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
@@ -16,8 +17,22 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+extern "C" void fuxi_hid_buttons_static_init(void) __asm__("__GLOBAL__sub_I_FuxiHidButtons.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *fuxi_hid_buttons_allocate(void);
+extern "C" void fuxi_buttons_probe(void);
+extern "C" void fuxi_haptics_probe(void); // FuxiHapticsProbe.cpp, PM8550B HAP525_HV LRA (default haptics=1; 0 disables)
+extern "C" void fuxi_backlight_probe(void);
+extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
+extern "C" void sheng_bluetooth_probe(void); // BluetoothProbe.cpp, boot-arg bluetooth=1 (own thread)
+extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=1 (survey) / adsp=2 (DSP + GLINK)
+extern "C" void sheng_battery_probe(void); // BatteryProbe.cpp, boot-arg battery=1 or adsp=2
+extern "C" void sheng_audio_probe(void);  // AudioProbe.cpp, default audio=1 (silent serve; audio=0 disables)
+extern "C" void fuxi_camera_probe(void);  // FuxiCameraProbe.cpp, default camera=1 (AppleCamera IOService; camera=0 disables)
+extern "C" void fuxi_usb_probe(void);     // UsbProbe.cpp, boot-arg usb=1 (native AppleUSBXDCI device stack)
+extern "C" void fuxi_cpufreq_wake(void);  // CpuFreqProbe.cpp: wake governor out of idlePoll immediately on input
+extern "C" void fuxi_gpu_dcvs_wake(void); // GpuPowerProbe.cpp: wake GPU DCVS out of idlePoll immediately on touch
 
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -36,8 +51,7 @@ extern volatile uint32_t native_legacy_transfer_calls;
 volatile uint64_t *native_touch_report_ring;
 volatile uint32_t native_touch_report_count;
 
-// Strong no-op stub for optional hardware button sink referenced by NativeHidInput.cpp.
-void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
+// native_buttons_set_sink is provided by FuxiButtonProbe.cpp (PMIC power/volume keys).
 
 static unsigned autoConfigured, autoFirst, autoCount, autoInterval, autoSent;
 static uint64_t autoNext, autoFrequency;
@@ -154,10 +168,18 @@ void native_hid_input_observed(unsigned event, int result) {
         native_hid_input_events[event] = native_hid_input_events[event] + 1;
         native_hid_input_results[event] = result;
     }
-    if (event == 6 && native_touch_report_ring) {
-        const uint32_t n = native_touch_report_count;
-        native_touch_report_ring[n & 65535] = mach_absolute_time();
-        native_touch_report_count = n + 1;
+    if (event == 6) {
+        if (native_touch_report_ring) {
+            const uint32_t n = native_touch_report_count;
+            native_touch_report_ring[n & 65535] = mach_absolute_time();
+            native_touch_report_count = n + 1;
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        fuxi_cpufreq_wake();
+        fuxi_gpu_dcvs_wake();
+    } else if (event == 4 || event == 5) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        fuxi_cpufreq_wake();
     }
 }
 
@@ -168,6 +190,16 @@ void native_hid_input_probe(void) {
     if (!PE_parse_boot_argn("offline-hid-input", &enabled, sizeof(enabled)) || enabled != 1) return;
     if (native_hid_stage) return;
     native_hid_stage = 1;
+    fuxi_buttons_probe();  // PMIC power/volume keys -> report 2 (buttons=1), see FuxiButtonProbe.cpp
+    fuxi_haptics_probe();  // PM8550B HAP525_HV LRA haptics (default haptics=1; 0 disables), see FuxiHapticsProbe.cpp
+    fuxi_backlight_probe();  // DSI DCS panel brightness service (backlight=1), see FuxiBacklight.cpp
+    sheng_wifi_probe();
+    sheng_bluetooth_probe(); // WCN7850 GENI UART14 + QcaBluetooth + UART.SK (boot-arg bluetooth=1), see BluetoothProbe.cpp
+    sheng_adsp_probe();      // SM8550 ADSP survey (default adsp=1) or DSP+GLINK (adsp=2), see AdspProbe.cpp
+    sheng_battery_probe();   // IOPMPowerSource over PMIC GLINK (adsp=2 or battery=1), see BatteryProbe.cpp
+    sheng_audio_probe();     // Dual CS35L41 + AudioReach + ShengAudio service (default audio=1; audio=0 disables), see AudioProbe.cpp
+    fuxi_camera_probe();     // Native AppleCamera IOService for ISP.mediacapture HAL (default camera=1; camera=0 disables)
+    fuxi_usb_probe();        // SM8550 DWC3 + AppleUSBXDCI native USB device stack (boot-arg usb=1), see UsbProbe.cpp
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!native_hid_load_status)
         native_hid_matching_load_status = OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
@@ -181,7 +213,26 @@ void native_hid_input_probe(void) {
         OSSafeReleaseNULL(name);
     }
     bool started = false;
+    bool btnStarted = false;
+    int btnMetaStatus = -1;
     if (native_hid_load_status == 0) {
+        if (native_hid_class_sizes[2] == 0xc8) {
+            if (void *btnHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name)) {
+                fuxi_hid_buttons_static_init();
+                btnMetaStatus = OSMetaClass::postModLoad(btnHandle);
+                if (!btnMetaStatus) {
+                    IOService *platform = IOService::getPlatform();
+                    IOService *buttons = fuxi_hid_buttons_allocate();
+                    bool btnValid = buttons && buttons->metaCast("IOHIDEventService") && buttons->init();
+                    bool btnAttached = btnValid && platform && buttons->attach(platform);
+                    btnStarted = btnAttached && buttons->start(platform);
+                    if (!btnStarted && buttons) {
+                        if (btnAttached) buttons->detach(platform);
+                        OSSafeReleaseNULL(buttons);
+                    }
+                }
+            }
+        }
         OSDictionary *match = IOService::serviceMatching("IOHIDResource");
         IOService *resource = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
         native_hid_resource_found = resource != nullptr;
@@ -225,9 +276,10 @@ void native_hid_input_probe(void) {
         OSSafeReleaseNULL(match);
     }
     native_hid_stage = 3;
-    printf("[fuxi-hid] load=%d evt=%d res=%u devSize=%u meta=%d started=%u\n",
+    printf("[fuxi-hid] load=%d evt=%d res=%u devSize=%u evtSvcSize=%u meta=%d started=%u btnMeta=%d btnStarted=%u\n",
            native_hid_load_status, native_hid_matching_load_status, native_hid_resource_found,
-           native_hid_class_sizes[4], native_hid_input_meta_status, started ? 1u : 0u);
+           native_hid_class_sizes[4], native_hid_class_sizes[2], native_hid_input_meta_status,
+           started ? 1u : 0u, btnMetaStatus, btnStarted ? 1u : 0u);
     native_hid_checkpoint();
 }
 }

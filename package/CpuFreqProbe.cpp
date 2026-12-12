@@ -43,12 +43,14 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
 #include "CpuFreqSnapshot.h"
 #include "QcomRpmh.h"
 #include "ThermalProbe.h"
+#include "ThermalPolicy.h"
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -71,6 +73,7 @@ struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], bus
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
 extern volatile uint32_t native_adreno_method_stats[20][4];
+uint32_t native_adreno_submit_count(void);
 extern volatile uint32_t native_hid_input_events[8];
 extern volatile int32_t native_keyboard_hid_stats[6];
 extern volatile uint32_t native_thermal_info[9];
@@ -78,6 +81,8 @@ extern volatile uint32_t native_thermal_over[3];
 extern volatile int32_t native_thermal_now[8];
 extern volatile uint32_t native_thermal_lmh[3][8];
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
+extern volatile uint32_t armcpu_cpu_init_completed;
+void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
@@ -163,6 +168,42 @@ void voteDomain(unsigned d) {
     w.votedKHz = khz;
 }
 
+struct Levels;
+static volatile bool gDisplayPowered = true;
+static volatile uint32_t gGovWakeSeq;
+static volatile uint32_t gGovWantInputWake;
+static uint8_t gL3Index[kLutEntries];
+static uint32_t gL3KHz[kLutEntries];
+static unsigned gL3Count;
+static bool gL3Ready;
+
+void buildL3Levels() {
+    if (gL3Ready || !gL3.va || !(rd32(gL3.va, kRegEnable) & 1)) return;
+    gL3Count = 0;
+    uint32_t prev = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);
+        if (i > 0 && khz == prev) break;
+        prev = khz;
+        if (gCapKHz && khz > gCapKHz) continue;
+        unsigned at = gL3Count;
+        while (at > 0 && gL3KHz[at - 1] > khz) {gL3KHz[at] = gL3KHz[at - 1]; gL3Index[at] = gL3Index[at - 1]; --at;}
+        gL3KHz[at] = khz; gL3Index[at] = (uint8_t)i; ++gL3Count;
+    }
+    if (gL3Count) gL3Ready = true;
+}
+
+void voteL3Tier(unsigned tier) {
+    buildL3Levels();
+    if (!gL3Ready || !gL3Count) return;
+    const unsigned slot = tier == 0 ? 0u : (tier == 1 ? gL3Count / 2u : gL3Count - 1u);
+    const int level = (int)gL3Index[slot];
+    if (gL3.voted == level) return;
+    wr32(gL3.va, kRegL3Vote, (uint32_t)level);
+    gL3.voted = level;
+    gL3.votedKHz = gL3KHz[slot];
+}
+
 void voteL3() {
     uint32_t khz = 0;
     int level = pickLevel(gL3.va, false, &khz, nullptr);
@@ -207,11 +248,18 @@ struct Levels {
 Levels gLevels[3];
 uint32_t gFloorKHz;
 uint32_t gEFloorKHz = 768000;
-unsigned gBoostMs, gFrameMs, gFramePct;
+unsigned gBoostMs, gFrameMs, gFramePct, gPrimeFramePct;
 bool gHidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
-int32_t gBoostMaxMc = 85000, gBoostResumeMc = 78000;
+bool gThermalLegacy = false;
+bool gEShedEnabled = true;
+unsigned gGoldShedMode = 1u;
+bool gD2ShedTurbo = false;
+uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
+uint32_t gD1LmhCapKHz = 2323200u;
+int gMemThermalActive = 0;
+int32_t gBoostMaxMc = 75000, gBoostResumeMc = 72000;
 bool gBoostThermalLatched[3];
 constexpr int32_t kThermalNone = (-2147483647 - 1);
 
@@ -560,34 +608,56 @@ bool applyMemBcmTier(uint32_t tier) {
 uint8_t levelIndex(const Levels &l, unsigned at) {return at < l.count ? l.index[at] : l.boostIndex;}
 uint32_t levelKHz(const Levels &l, unsigned at) {return at < l.count ? l.khz[at] : l.boostKHz;}
 
-bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t votedKHz) {
+bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t votedKHz,
+                   const ShengThermalBoostSnapshot *cachedSnap = nullptr, bool cachedValid = false) {
     ShengThermalBoostSnapshot snap = {};
-    if (!sheng_thermal_boost_snapshot(&snap)) {
-        gBoostThermalLatched[d] = true;
-        return false;
+    if (cachedSnap) {
+        if (!cachedValid) {
+            gBoostThermalLatched[d] = true;
+            return false;
+        }
+        snap = *cachedSnap;
+    } else {
+        if (!sheng_thermal_boost_snapshot(&snap)) {
+            gBoostThermalLatched[d] = true;
+            return false;
+        }
     }
     // Reject stale thermal snapshots when sampling stops or falls behind.
     const uint64_t periodNs = (uint64_t)snap.period_ms * 1000000ull;
     const uint64_t maxAgeNs = periodNs * 3ull > 1000000000ull ? periodNs * 3ull : 1000000000ull;
-    if (!snap.sample_count || !snap.sample_ns || nowNs < snap.sample_ns || (nowNs - snap.sample_ns) > maxAgeNs) {
+    if (!sheng_thermal_snapshot_fresh(snap.sample_count, snap.sample_ns, nowNs, maxAgeNs)) {
         gBoostThermalLatched[d] = true;
         return false;
     }
     const int32_t mc = snap.cpu_mc[d];
     if (mc == kThermalNone) return false;
-    if (snap.over_any) {
+    if (snap.pressure_level >= 3u) {
         gBoostThermalLatched[d] = true;
         return false;
     }
-    // Require LMh status to be explicitly clear (0); reject both pending (1) and unmapped/unknown (2).
-    if (snap.lmh_pending[d] != 0) {
-        if (snap.lmh_pending[d] == 1 && gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
-        gBoostThermalLatched[d] = true;
-        return false;
-    }
-    if (stateKHz && votedKHz && stateKHz * 5 < votedKHz * 4) {
-        gBoostThermalLatched[d] = true;
-        return false;
+    if (gThermalLegacy) {
+        if (snap.over_any) {
+            gBoostThermalLatched[d] = true;
+            return false;
+        }
+        if (snap.lmh_pending[d] != 0) {
+            if (snap.lmh_pending[d] == 1 && gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
+            gBoostThermalLatched[d] = true;
+            return false;
+        }
+        if (stateKHz && votedKHz && stateKHz * 5 < votedKHz * 4) {
+            gBoostThermalLatched[d] = true;
+            return false;
+        }
+    } else {
+        if (gMemThermalActive || (snap.mem_mc != kThermalNone && snap.mem_mc >= 85000)) return false;
+        // Clear pending HW LMh IRQ and skip boost this window without sticky thermal latch; ignore unmapped GIC (2).
+        if (snap.lmh_pending[d] == 1u) {
+            if (gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
+            return false;
+        }
+        if (stateKHz && votedKHz && (uint64_t)stateKHz * 100ull < (uint64_t)votedKHz * 88ull) return false;
     }
     if (mc >= gBoostMaxMc) {
         gBoostThermalLatched[d] = true;
@@ -600,12 +670,12 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
     return true;
 }
 
-// Monotonic active thermal cap (% of non-turbo max): 100% below 90 C (unless over_any -> 75%),
-// linearly ramping 75% -> 50% across 90..95 C and clamped to 50% at >= 95 C.
+// Monotonic active thermal cap (% of non-turbo max) tuned for compact handheld thermal comfort (fuxi):
+// 100% below 70 C (unless over_any -> 75%), linearly ramping 100% -> 55% across 70..85 C and clamped to 50% at >= 85 C.
 uint32_t thermalCapPercent(int32_t mc, bool overAny) {
     if (mc == kThermalNone) return 100u;
-    if (mc >= 95000) return 50u;
-    if (mc >= 90000) return 75u - (uint32_t)(((uint64_t)(mc - 90000) * 25ull) / 5000ull);
+    if (mc >= 85000) return 50u;
+    if (mc >= 70000) return 100u - (uint32_t)(((uint64_t)(mc - 70000) * 45ull) / 15000ull);
     return overAny ? 75u : 100u;
 }
 
@@ -672,9 +742,9 @@ void governorThread(void *, wait_result_t) {
         }
         return count;
     };
-    // Track legacy Method 5 + NativeMetal Method 19 (SubmitManifest).
+    // Track all GPU submit methods (Method 5/19/21 via Adreno740 PR #37 helper).
     auto gpuSubmitCount = [&]() -> uint32_t {
-        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
+        return native_adreno_submit_count();
     };
     uint32_t hidCount = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
@@ -688,9 +758,32 @@ void governorThread(void *, wait_result_t) {
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
-    bool fastPoll = false;
+    bool fastPoll = false, idlePoll = false, prevBoost = false;
+    ShengThermalBoostSnapshot lastValidTsnap = {};
+    bool haveLastValidTsnap = false;
+    uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
+    sheng_gold_shed_state goldShedSt = {};
+    uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
-        IOSleep(fastPoll ? 8 : 16);
+        const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        const uint32_t sleepMs = dispSleep ? 100u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
+        if (!dispSleep && !prevBoost && boostAbs) {
+            const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gGovWantInputWake, 1u, __ATOMIC_SEQ_CST);
+            if (hidActivity() != hidCount) {
+                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
+            } else {
+                assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+                if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake || hidActivity() != hidCount) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
+            }
+        } else {
+            IOSleep(sleepMs);
+        }
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -714,9 +807,11 @@ void governorThread(void *, wait_result_t) {
                 haveSubmit = true;
             }
         }
-        const bool framing = t < frameEnd;
+        const bool displayOn = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        const bool framing = displayOn && t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
-        const bool boost = t < boostEnd;
+        const bool boost = displayOn && t < boostEnd;
+        prevBoost = boost;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -735,6 +830,62 @@ void governorThread(void *, wait_result_t) {
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
         snapshotBegin(t, ns, cpuBusy, rec.flags);
+        ShengThermalBoostSnapshot tsnap = {};
+        const bool tsnapHave = sheng_thermal_boost_snapshot(&tsnap);
+        uint64_t thermNowNs = gSnapshot.sampleNs;
+        if (tsnapHave) {
+            uint64_t afterNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &afterNs);
+            if (afterNs > thermNowNs) thermNowNs = afterNs;
+        }
+        const bool tsnapFresh = tsnapHave && sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull);
+        if (tsnapFresh) {
+            lastValidTsnap = tsnap;
+            haveLastValidTsnap = true;
+            sheng_thermal_mem_update(&gMemThermalActive, tsnap.mem_mc);
+        }
+        const ShengThermalBoostSnapshot *capSnap = tsnapFresh ? &tsnap : (haveLastValidTsnap ? &lastValidTsnap : nullptr);
+        int32_t pHotMc = kThermalNone;
+        if (capSnap) {
+            if (capSnap->cpu_mc[1] != kThermalNone) pHotMc = capSnap->cpu_mc[1];
+            if (capSnap->cpu_mc[2] != kThermalNone && (pHotMc == kThermalNone || capSnap->cpu_mc[2] > pHotMc)) pHotMc = capSnap->cpu_mc[2];
+        }
+        bool pLmhActive = false;
+        bool d2ClippedNow = false;
+        bool d2SevereClip = false;
+        bool d2Stage2Clip = false;
+        for (unsigned pd = 1; pd < 3; ++pd) {
+            if (!gDomain[pd].va || !ready[pd] || busy[pd] < 700 || gDomain[pd].voted < 0) continue;
+            const uint32_t pState = (rd32(gDomain[pd].va, kRegDomainState) & 0xff) * kXoKHz;
+            if (pState && gDomain[pd].votedKHz && (uint64_t)pState * 100ull < (uint64_t)gDomain[pd].votedKHz * 92ull)
+                pLmhActive = true;
+            if (pd == 2 && gLevels[2].count > 0 && busy[2] >= 750) {
+                const uint32_t nonTurbo = gLevels[2].khz[gLevels[2].count - 1];
+                const uint32_t d2Ref = gDomain[2].votedKHz < nonTurbo ? gDomain[2].votedKHz : nonTurbo;
+                if ((pState && d2Ref && (uint64_t)pState * 100ull < (uint64_t)d2Ref * 98ull) ||
+                    (tsnapFresh && tsnap.lmh_pending[2] == 1u))
+                    d2ClippedNow = true;
+                if (pState && d2Ref && (uint64_t)pState * 100ull < (uint64_t)d2Ref * 92ull)
+                    d2SevereClip = true;
+                if (pState && d2Ref && (uint64_t)pState * 100ull < (uint64_t)d2Ref * 87ull)
+                    d2Stage2Clip = true;
+            }
+        }
+        if (d2ClippedNow) d1ClipHoldNs = 200000000ull;
+        else d1ClipHoldNs = d1ClipHoldNs > ns ? d1ClipHoldNs - ns : 0;
+        const bool d2Clipped = d2ClippedNow || d1ClipHoldNs > 0;
+        if (framing && busy[2] >= 500u) d1ActiveHoldNs = 250000000ull;
+        else d1ActiveHoldNs = d1ActiveHoldNs > ns ? d1ActiveHoldNs - ns : 0;
+        const uint32_t d1EffD2Busy = (framing && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
+        unsigned d1HotCores = 0;
+        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;
+        const bool armInitDone = __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0;
+        const bool schedReady = displayOn && ready[0] && ready[1] && ready[2] && kCpus == 8 && armInitDone;
+        const uint32_t wantRecMask = sheng_gold_shed_update(
+            &goldShedSt, gThermalLegacy ? 0u : gGoldShedMode, schedReady ? 1 : 0,
+            framing ? 1 : 0, (uint32_t)busy[2],
+            d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
+            capSnap ? capSnap->pressure_level : 0u, ns);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -754,10 +905,13 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            if (busy[d] < 750) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
+            if (busy[d] < 850) {
+                const uint64_t need = (uint64_t)curKHz * busy[d] * 125 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
+                if (d == 0 && !gThermalLegacy && framing && !d2Clipped && !d2SevereClip && !pLmhActive && busy[0] >= 500u) {
+                    while (want + 1 < l.count && l.khz[want] < 1017600u) ++want;
+                }
             }
             if (busy[d] >= 500 && cur[d] <= l.count) {
                 volatile uint32_t *th = &native_cpufreq_throttle[d * 3];
@@ -773,38 +927,93 @@ void governorThread(void *, wait_result_t) {
                     fullState[d] += stateKHz / 1000;
                 }
             }
-            if (framing)
-                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * gFramePct) ++want;
+            if (framing && (d > 0 || gThermalLegacy)) {
+                const uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
+                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
+            }
             if (d > 0) {
-                quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
+                // Only treat >= 20% P/Prime cluster activity as active for the 192 ms half-max hold
+                // so light background/10 Hz UI wakes do not pin d1 at ~1443 MHz while idle.
+                quietNs[d] = busy[d] < 200 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
-                else if (quietNs[d] < 192000000ull)
+                else if (displayOn && quietNs[d] < 192000000ull)
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
             } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
                 // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
-            const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
-            if (boostAllowed && busy[d] >= 900)
+            if (!displayOn) {
+                // While the display is off, cap clusters to <= 50% of non-turbo max so background daemons do not heat the handset.
+                const uint64_t offCap = (uint64_t)l.khz[nonTurboMax] / 2ull;
+                if (want > nonTurboMax) want = nonTurboMax;
+                while (want > 0 && l.khz[want] > offCap) --want;
+            }
+            const bool shedCoresQuiet = (goldShedSt.active >= 2u)
+                ? (cpuBusy[5] < 50u && cpuBusy[6] < 50u) : (cpuBusy[6] < 50u);
+            const bool d2ShedTurboOk = gD2ShedTurbo && goldShedSt.active && !d2Clipped && shedCoresQuiet;
+            const bool d2MultiGoldRailBlock = (!gThermalLegacy && d == 2 && gD1LmhCapKHz && framing &&
+                ((d1HotCores >= 2u && !d2ShedTurboOk) || (goldShedSt.active && d2Clipped)));
+            const bool boostAllowed = displayOn && gBoostEnabled && l.hasBoost &&
+                boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0, &tsnap, tsnapHave) &&
+                !d2MultiGoldRailBlock;
+            const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
+            if (boostAllowed && busy[d] >= boostBusyMin)
                 want = l.count;
             // Monotonic active thermal ceiling applied AFTER boostAllowed (verified via fresh snapshot).
-            {
-                ShengThermalBoostSnapshot tsnap = {};
-                if (sheng_thermal_boost_snapshot(&tsnap) && tsnap.sample_count && tsnap.sample_ns &&
-                    gSnapshot.sampleNs >= tsnap.sample_ns && (gSnapshot.sampleNs - tsnap.sample_ns) <= 2000000000ull) {
-                    const uint32_t pct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
+            bool thermalUrgent = false;
+            if (capSnap) {
+                if (gThermalLegacy) {
+                    const uint32_t pct = thermalCapPercent(capSnap->cpu_mc[d], capSnap->over_any != 0);
                     if (pct < 100u) {
                         const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > 0 && l.khz[want] > capKHz) --want;
                     }
+                } else {
+                    const uint32_t capKHz = sheng_thermal_domain_cap_khz(
+                        d, l.khz[nonTurboMax], gEFloorKHz, capSnap->cpu_mc[d], pHotMc,
+                        capSnap->pressure_level, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
+                    if (capKHz < l.khz[nonTurboMax]) {
+                        if (want > nonTurboMax) want = nonTurboMax;
+                        while (want > 0 && l.khz[want] > capKHz) --want;
+                        if (d == 0 && gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
+                            while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+                        }
+                        if (capSnap->pressure_level >= 3u) thermalUrgent = true;
+                    }
+                }
+            }
+            if (d == 0 && !gThermalLegacy && gEShedEnabled) {
+                const uint32_t d0Cap = sheng_d0_framing_cap_khz(
+                    l.khz[nonTurboMax], gEFloorKHz, 1, framing ? 1 : 0,
+                    d1EffD2Busy, d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, pLmhActive ? 1 : 0, goldShedSt.active);
+                if (d0Cap < l.khz[nonTurboMax]) {
+                    const uint32_t prevWant = want;
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > d0Cap && (!gEFloorKHz || l.khz[want - 1] >= gEFloorKHz)) --want;
+                    if ((want < prevWant || (want < cur[d] && curKHz > d0Cap)) &&
+                        (d2Clipped || d2SevereClip || pLmhActive))
+                        thermalUrgent = true;
+                }
+            }
+            if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
+                const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
+                    l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
+                    d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
+                if (d1Cap < l.khz[nonTurboMax]) {
+                    const uint32_t d1Floor = (goldShedSt.active >= 1u && d2Clipped) ? 2054400u : 2188800u;
+                    const uint32_t prevWant = want;
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > d1Cap && l.khz[want - 1] >= d1Floor) --want;
+                    if (want < prevWant || (want < cur[d] && curKHz > d1Cap)) thermalUrgent = true;
                 }
             }
             if (want > cur[d]) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
                 downNs[d] += ns;
-                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= 64000000ull) {
+                const uint64_t downHoldNs = (!gThermalLegacy && framing && d == 2) ? 160000000ull : 64000000ull;
+                if ((cur[d] == l.count && !boostAllowed) || thermalUrgent || downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
                 }
             } else {
@@ -817,19 +1026,28 @@ void governorThread(void *, wait_result_t) {
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
-        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
+        uint32_t sumBusy = 0;
+        for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
+        uint32_t wantTier = 0;
+        if (!displayOn) wantTier = 0;
+        else if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
+        else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
+        if (gL3.va && gMode >= 4) voteL3Tier(wantTier);
+        else if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
         snapshotL3();
         snapshotMemBcm();
         IOLockUnlock(gLock);
-        fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
+        if (wantRecMask != curRecMask && armInitDone) {
+            sched_perfcontrol_update_recommended_cores(wantRecMask);
+            curRecMask = wantRecMask;
+            __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);
+        }
+        fastPoll = displayOn && (framing || boost || busy[1] >= 350 || busy[2] >= 350);
+        idlePoll = displayOn && !fastPoll && busy[0] < 200 &&
+                   quietNs[1] >= 192000000ull && quietNs[2] >= 192000000ull;
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
-            uint32_t sumBusy = 0;
-            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
-            uint32_t wantTier = 0;
-            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
-            else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
             if (wantTier > memTier) {
                 memDownNs = 0;
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
@@ -859,14 +1077,15 @@ void governorThread(void *, wait_result_t) {
                 native_cpufreq_ramp[d * 3 + 2] = fullVote[d] ? (uint32_t)(fullState[d] * 100 / fullVote[d]) : 0;
                 full[d] = late[d] = 0; fullVote[d] = fullState[d] = 0;
             }
-            if (loggedWindows < 12) {
-                ++loggedWindows;
-                printf("[fuxi-cpufreq] w%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) L3=%uMHz memT=%u(s%u) boosts=%u temp=%d/%d/%dC\n",
+            ++loggedWindows;
+            if (loggedWindows <= 12 || (loggedWindows <= 120 && loggedWindows % 6 == 0)) {
+                printf("[fuxi-cpufreq] w%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) L3=%uMHz memT=%u(s%u) boosts=%u disp=%u temp=%d/%d/%dC\n",
                        loggedWindows,
                        native_cpufreq_gov[1], native_cpufreq_gov[2],
                        native_cpufreq_gov[4], native_cpufreq_gov[5],
                        native_cpufreq_gov[7], native_cpufreq_gov[8],
                        gL3.votedKHz / 1000, gMemBcm.tier, gMemBcm.sends, native_cpufreq_boosts,
+                       displayOn ? 1u : 0u,
                        native_thermal_now[0] == kThermalNone ? -1 : native_thermal_now[0] / 1000,
                        native_thermal_now[1] == kThermalNone ? -1 : native_thermal_now[1] / 1000,
                        native_thermal_now[2] == kThermalNone ? -1 : native_thermal_now[2] / 1000);
@@ -888,10 +1107,13 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     const uint64_t ageNs = s.sequence && nowNs >= s.sampleNs ? nowNs - s.sampleNs : 0;
+    const uint32_t recMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
+    const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
+        ((recMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
     size_t n = (size_t)snprintf(out, capacity,
-        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u\n",
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u gold_shed=%u rec_mask=0x%x\n",
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
-        (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u);
+        (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u, goldShed, recMask);
     const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/M", "X3/P"};
     for (unsigned d = 0; d < 3 && n < capacity; ++d) {
         const DomainSnapshot &v = s.domain[d];
@@ -954,9 +1176,25 @@ extern "C" void sheng_cpufreq_poll(void) {
     IOLockUnlock(gLock);
 }
 
+extern "C" void fuxi_cpufreq_display_power(bool on) {
+    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+    if (on) {
+        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
+}
+
+extern "C" void fuxi_cpufreq_wake(void) {
+    if (!__atomic_load_n(&gGovWantInputWake, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gGovWantInputWake, 0u, __ATOMIC_ACQ_REL)) {
+        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 350, frameMs = 180, framePct = 50, primeFramePct = 100, hidBoost = 1;
+    unsigned boostEn = 0, boostMaxC = 75, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
@@ -967,15 +1205,37 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));
+    PE_parse_boot_argn("cpufreq-prime-frame-pct", &primeFramePct, sizeof(primeFramePct));
     gFrameMs = frameMs;
     gFramePct = framePct > 100 ? 100 : framePct;
+    gPrimeFramePct = primeFramePct > 100 ? 100 : primeFramePct;
     gFloorKHz = minMHz * 1000;
     gEFloorKHz = eMinMHz * 1000;
     PE_parse_boot_argn("cpufreq-boost", &boostEn, sizeof(boostEn));
     PE_parse_boot_argn("cpufreq-boost-max-c", &boostMaxC, sizeof(boostMaxC));
     if (boostMaxC < 50) boostMaxC = 50;
     if (boostMaxC > 105) boostMaxC = 105;
-    boostResumeC = boostMaxC - 7;
+    PE_parse_boot_argn("cpufreq-thermal-legacy", &thermalLegacy, sizeof(thermalLegacy));
+    PE_parse_boot_argn("cpufreq-e-shed", &eShedEn, sizeof(eShedEn));
+    PE_parse_boot_argn("edge-gold-lmh-shed", &goldShedEn, sizeof(goldShedEn));
+    PE_parse_boot_argn("cpufreq-d2-shed-turbo", &d2ShedTurbo, sizeof(d2ShedTurbo));
+    uint32_t d1LmhCapMHz = 0;
+    const bool haveD1CapArg = PE_parse_boot_argn("cpufreq-d1-lmh-cap", &d1LmhCapMHz, sizeof(d1LmhCapMHz));
+    gThermalLegacy = (thermalLegacy != 0);
+    gEShedEnabled = (eShedEn != 0);
+    gGoldShedMode = goldShedEn > 3u ? 3u : goldShedEn;
+    gD2ShedTurbo = (d2ShedTurbo != 0);
+    if (!haveD1CapArg) {
+        gD1LmhCapKHz = 2323200u;
+    } else if (d1LmhCapMHz == 0) {
+        gD1LmhCapKHz = 0;
+    } else {
+        if (d1LmhCapMHz < 2188) d1LmhCapMHz = 2188;
+        if (d1LmhCapMHz > 2803) d1LmhCapMHz = 2803;
+        gD1LmhCapKHz = d1LmhCapMHz * 1000u + 999u;
+    }
+    gMemThermalActive = 0;
+    boostResumeC = boostMaxC - (gThermalLegacy ? 7u : 3u);
     PE_parse_boot_argn("cpufreq-boost-resume-c", &boostResumeC, sizeof(boostResumeC));
     if (boostResumeC >= boostMaxC) boostResumeC = boostMaxC - 1;
     PE_parse_boot_argn("cpufreq-mem-bcm", &memBcmEn, sizeof(memBcmEn));
@@ -987,6 +1247,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     if (!mode || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;
+    __atomic_store_n(&gAppliedRecMask, SHENG_CPU_MASK_ALL, __ATOMIC_RELEASE);
     for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
         gRawLutSnapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
     native_cpufreq_stage = 1;

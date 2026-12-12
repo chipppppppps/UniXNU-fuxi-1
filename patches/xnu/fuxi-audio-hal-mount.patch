@@ -1,0 +1,57 @@
+--- a/bsd/kern/kern_exec.c	2026-12-05 19:00:00
++++ b/bsd/kern/kern_exec.c	2026-12-06 23:55:00
+@@ -8600,6 +8600,8 @@
+ 	if (path) {
+ 		kfree_data(path, 256);
+ 	}
+ }
++volatile int native_audio_hal_stage = -1;
++volatile int native_audio_hal_status = -1;
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8686,6 +8688,45 @@
+ 	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
+ 	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
+ 	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
++	/* fuxi audio: mount /private/var/ngpu/audio over /System/Library/Audio/Plug-Ins/HAL without MNT_UNION
++	 * (matching UniXNU-sheng): AppleAOPAudioPlugin and usbaudiodxpc wait for AOP hardware absent on SM8550,
++	 * causing VirtualAudio's deferred initialization to time out ("No Audio Device Available").
++	 * BTAudioHALPlugin.driver is copied unchanged into /private/var/ngpu/audio by build-fuxi-gpu-addon.py. */
++	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++	static volatile int audio_stage, audio_status;
++	{
++		vnode_t audio_probe = NULLVP;
++		int audio_error = vnode_lookup(audio_source, 0, &audio_probe, vfs_context_current());
++		audio_stage = 1;
++		if (!audio_error) {
++			vnode_put(audio_probe);
++			audio_probe = NULLVP;
++			struct mount_args audio_request = {.type = scratch + 0x600, .path = scratch + 0x600 + 0x20, .flags = MNT_RDONLY,
++			    .data = scratch + 0x600 + 0x100};
++			int32_t audio_result = 0;
++			if (!(audio_error = copyout("bindfs", audio_request.type, 7)) &&
++			    !(audio_error = copyout(audio_point, audio_request.path, sizeof(audio_point))) &&
++			    !(audio_error = copyout(audio_source, audio_request.data, sizeof(audio_source)))) {
++				audio_stage = 2;
++				native_bindfs_boot_mount = 1;
++				audio_error = mount(p, &audio_request, &audio_result);
++				native_bindfs_boot_mount = 0;
++				if (!audio_error) {
++					audio_stage = 3;
++					audio_error = vnode_lookup("/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist", 0, &audio_probe,
++					    vfs_context_current());
++					if (!audio_error) {vnode_put(audio_probe); audio_probe = NULLVP; audio_stage = 4;}
++					/* stage 5: system AppleAOPAudioPlugin is hidden */
++					if (!audio_error && vnode_lookup("/System/Library/Audio/Plug-Ins/HAL/AppleAOPAudioPlugin.driver", 0, &audio_probe,
++					    vfs_context_current())) {audio_stage = 5;} else if (audio_probe) {vnode_put(audio_probe); audio_probe = NULLVP;}
++				}
++			}
++		}
++		native_audio_hal_stage = audio_stage;
++		native_audio_hal_status = audio_error;
++		audio_status = audio_error;
++	}
++	printf("audio: plug-in mount stage %d status %d\n", audio_stage, audio_status);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

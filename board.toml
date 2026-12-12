@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi", "QcaBluetooth"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -34,6 +34,7 @@ archives = [
   "device:scripts/build-fuxi-adreno740-accelerator.py",
   "device:scripts/build-fuxi-usb-debug.py",
   "device:scripts/build-fuxi-touch-hid-27.py",
+  "device:scripts/build-fuxi-usb-27.py",
   "device:scripts/build-fuxi-legacy-display-27.py",
 ]
 
@@ -101,7 +102,7 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "FUXIESP"
-size_mib = 122
+size_mib = 185
 loader = "firmware"
 title = "UniXNU"
 panic_screen = true
@@ -111,6 +112,43 @@ text_fixups = [
   # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
   # validation instead of raising CASecureIndicatorLayerInvalidName.
   "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+  # V57AP (iPhone 17) UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]
+  # (VA 0x18508e65c, dyld_shared_cache_arm64e.01+0x4c8e65c): change tbnz w23, #0, +0x20 (17010037)
+  # to unconditional b +0x20 (08000014) so querying dictation language state never triggers
+  # recursive write-on-read kbd preference broadcasts.
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController init]
+  # (VA 0x184b02038, dyld_shared_cache_arm64e.01+0x4702038): change cbz w0, +0x258 (c0120034)
+  # to unconditional b +0x258 (96000014) to take Apple's existing !isDictationAvailable early
+  # return-nil path (avoids spawning _UIDictationTelephonyMonitor against disabled CommCenter,
+  # localspeechrecognition/AFDictationConnection, and the UIKeyboardDictationAvailabilityDidChangeNotification
+  # storm that locks SpringBoard/Spotlight/Preferences/SearchBar main threads when the keyboard opens).
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController postNotificationName:userInfo:]
+  # (VA 0x1850191dc, dyld_shared_cache_arm64e.01+0x4c191dc): change tbnz w0, #0, +0x68 (40030037)
+  # to tbnz w0, #0, +0x260 (00130037) so UIKeyboardDictationAvailabilityDidChangeNotification
+  # returns cleanly instead of re-entering UISystemKeyboardDockController/_UISearchBarVisualProviderIOS.
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+  # V57AP (iPhone 17, 24A446, AID8023) VirtualAudio built-in speaker route bypasses:
+  # Xiaomi 13 has no Apple closed-loop AOP/Thiele-Small speaker protection, so skip the
+  # "HAL Speaker Protection is missing" failures in Playback (0x1460b4 tbz w19 -> nop),
+  # PlaybackAndRecord (0x10e468 tbz w9 -> nop, plus volume-mode 0x10e6e4 tbnz x0,#32 -> b +0xc0),
+  # and Broadcast (0x35ae74 tbz w0 -> nop), plus the Device_Speaker_Aspen speaker-protection
+  # audit terminate guard (0x173350 cbnz -> nop) and Playback's kHardwareOnlyReadOnly
+  # volume-mode precondition check (0x1464e0 b.ne -> nop).
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
+  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() fix:
+  # 0x31caac (bl MGCopyAnswer("IsVirtualDevice") -> mov x0, #0): with vmm-present=1, IsVirtualized()
+  # otherwise hijacks GetProductID() to virtual pid=195 ("v101") instead of real V57AP pid=8023,
+  # causing RoutingManager::RoutingManager to skip AID8023/VAD/graph_configurations.plist and throw.
+  # TapStreamPolicy (0x449284) is left at Apple's native V57AP value (0 = enabled) now that
+  # ShengAudio.driver's Speaker exposes Telemetry (idx 0) + Tap (idx 1, 'taps'=1) input streams.
+  "VirtualAudio,31caac,f80a0994,000080d2",
 ]
 kernel_args = [
   "debug=0x14e",
@@ -158,17 +196,20 @@ kernel_args = [
   "dpu-scanout=2",
   "gpu-dcvs=1",
   "gpu-addon=1",
-  "qcom-usb-debug=1",
-  "qcom-usb-ctl=1",
+  "usb=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
+  "buttons=1",
+  "backlight=1",
+  "wifi=5",
   "touch-hid=1",
   "thermal=1",
-  "thermal-ms=200",
+  # thermal-ms=200 and cpufreq-boost-max-c=75 dropped: match driver defaults, keeping headroom for optional usb_debug
   "cpufreq=4",
   "cpufreq-boost=1",
-  "cpufreq-boost-max-c=85",
+  "bluetooth=1",
+  "appsync=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
@@ -207,6 +248,13 @@ first_lba = 87630592
 last_lba = 124331002
 lba_bytes = 4096
 
+[adt.root.string]
+"serial-number" = "HPXHP9DMWR"
+"mlb-serial-number" = "HPX244600QXFUXI17"
+"model-number" = "MG6X4"
+"region-info" = "CH/A"
+"regulatory-model-number" = "A3521"
+
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
 kernel-ctrr-to-be-enabled = 0
@@ -226,6 +274,14 @@ model = "V57AP"
 
 [adt.product.u32]
 "thin-bezel" = 1
+# Match real iPhone 17 V57AP native 1206x2622 @3x (402x874 pt, subtype 2622) so FrontBoard/UIKit
+# runs all third-party apps full-screen without Classic Mode letterboxing; SM8550 DPU VIG0 QSEED4
+# hardware-downscales 1206x2622 -> 1080x2400 at zero CPU/GPU overhead.
+"artwork-device-subtype" = 2622
+# Match real V57AP DeviceTree.v57ap.im4p /product traits so Settings -> Accessibility -> Touch exposes
+# Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
+"ui-reachability" = 1
+"ui-pip" = 1
 
 [adt.buttons.string]
 compatible = "buttons"

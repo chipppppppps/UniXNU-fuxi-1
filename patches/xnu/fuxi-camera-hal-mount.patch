@@ -1,0 +1,52 @@
+Mount /System/Library/MediaCapture/ISP.mediacapture via read-only bindfs union before launchd starts.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8606,12 +8606,47 @@
+ volatile int native_appsync_lib_status = -1;
+ volatile int native_appsync_sb_stage = -1;
+ volatile int native_appsync_sb_status = -1;
++volatile int native_camera_hal_stage = -1;
++volatile int native_camera_hal_status = -1;
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+ 	uint32_t enabled = 0;
+ 	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
++	/* fuxi camera: expose /System/Library/MediaCapture/ISP.mediacapture via read-only bindfs union.
++	 * On iOS 27 (24A446) /System/Library/MediaCapture is absent on disk (H16ISP lives in dyld_shared_cache),
++	 * so union-mount /private/var/ngpu/camera (containing only MediaCapture/ISP.mediacapture) over
++	 * /System/Library before submounts (/System/Library/Extensions, LaunchDaemons, Audio/Plug-Ins/HAL). */
++	{
++		uint32_t cam_enabled = 1;
++		PE_parse_boot_argn("camera", &cam_enabled, sizeof(cam_enabled));
++		if (cam_enabled != 0) {
++			vnode_t mc_probe = NULLVP;
++			int mc_exists = (vnode_lookup("/System/Library/MediaCapture", 0, &mc_probe, vfs_context_current()) == 0);
++			if (mc_probe) {
++				vnode_put(mc_probe);
++				mc_probe = NULLVP;
++			}
++			if (mc_exists) {
++				static const char cam_mc_source[] = "/private/var/ngpu/camera/MediaCapture",
++				    cam_mc_point[] = "/System/Library/MediaCapture";
++				native_gpu_addon_mount(p, scratch, 0x400, cam_mc_source, sizeof(cam_mc_source),
++				    cam_mc_point, sizeof(cam_mc_point), "/System/Library/MediaCapture",
++				    "/System/Library/MediaCapture/ISP.mediacapture",
++				    &native_camera_hal_stage, &native_camera_hal_status);
++			} else {
++				static const char cam_lib_source[] = "/private/var/ngpu/camera",
++				    cam_lib_point[] = "/System/Library";
++				native_gpu_addon_mount(p, scratch, 0x400, cam_lib_source, sizeof(cam_lib_source),
++				    cam_lib_point, sizeof(cam_lib_point), "/System/Library/Extensions",
++				    "/System/Library/MediaCapture/ISP.mediacapture",
++				    &native_camera_hal_stage, &native_camera_hal_status);
++			}
++			printf("camera: hal mount stage %d status %d (mc_dir=%d)\n",
++			    native_camera_hal_stage, native_camera_hal_status, mc_exists);
++		}
++	}
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";

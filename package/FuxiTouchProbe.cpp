@@ -14,6 +14,7 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 extern "C" {
 #include "GeniSpi.h"
@@ -125,7 +126,9 @@ struct Session {
     uint64_t levelHz[TB_DFS_LEVELS];
     unsigned level, div;
     uint64_t actualHz;
-    uint32_t reads, drained, idleWakes, rearms, loggedEvents;
+    uint32_t reads, drained, idleWakes, rearms, loggedEvents, keepalives;
+    uint64_t lastPublishAbs, keepaliveIntervalAbs;
+    uint8_t ditherPhase;
 };
 
 int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
@@ -173,13 +176,15 @@ void mark(const Session &s, unsigned step) {native_touch_step = step; rows(s);}
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
 
-void publish(const Session &s, unsigned count, const fts_point *p) {
+void publish(Session &s, unsigned count, const fts_point *p, bool dither = false) {
     native_touch_seq = native_touch_seq + 1;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;
     for (unsigned i = 0; i < count && i < kPublishSlots; ++i) {
         int x, y;
         fts_map_point(&s.map, p[i].x, p[i].y, &x, &y);
+        if (x >= kHidXMax) x = kHidXMax - 1;
+        if (dither) x = (x + 1 < kHidXMax) ? (x + 1) : (x - 1);
         native_touch_xs[i] = x;
         native_touch_ys[i] = y;
         // HID Touch Screen Contact Identifier must be non-zero (1..10) so active finger 0 never collides with zeroed unused report slots.
@@ -187,7 +192,25 @@ void publish(const Session &s, unsigned count, const fts_point *p) {
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
+    s.lastPublishAbs = mach_absolute_time();
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+}
+
+// While a finger is held stationary, FTM5 still asserts ~120 Hz IRQs with on-chip-filtered identical (x, y),
+// so FtsTouchCore::set_slot() returns 0 and touchThread() never reaches its 16 ms timeout. Moreover,
+// IOHIDElementPrivate drops reports whose absolute elements are unchanged, so AppleUserHIDEventDriver
+// never dispatches identical keepalive reports to backboardd/SpringBoard. Toggle X by 1 HID unit (~0.035 px,
+// zero cumulative drift) at ~60 Hz while contacts stay down so SpringBoard's long-press and pause recognizers
+// receive a continuous touch stream without requiring finger motion.
+void maybeKeepalive(Session &s) {
+    if (!native_touch_contacts || !s.keepaliveIntervalAbs) return;
+    if (mach_absolute_time() - s.lastPublishAbs < s.keepaliveIntervalAbs) return;
+    fts_point pts[FTS_SLOTS];
+    const unsigned n = fts_touch_contacts(&s.core, pts, FTS_SLOTS);
+    if (!n) return;
+    s.ditherPhase ^= 1u;
+    ++s.keepalives;
+    publish(s, n, pts, s.ditherPhase != 0);
 }
 
 bool snapshot(Session &s) {
@@ -424,13 +447,14 @@ static bool drain(Session &s) {
             native_touch_contacts = n;
             if (n) {native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y;}
             native_touch_frames = native_touch_frames + 1;
-            publish(s, n, pts);
+            s.ditherPhase = 0;
+            publish(s, n, pts, false);
             if ((n != prevContacts) && (s.loggedEvents < 16 || (n >= 2 && s.loggedEvents < 32))) {
                 ++s.loggedEvents;
-                printf("[fuxi-touch] contact n=%u id0=%d raw=(%d,%d) px=(%d,%d) hid=%u irq=%u multi=%u/%u/%u edge=%u/%u/%u\n",
+                printf("[fuxi-touch] contact n=%u id0=%d raw=(%d,%d) px=(%d,%d) hid=%u ka=%u irq=%u multi=%u/%u/%u edge=%u/%u/%u\n",
                        n, n ? (pts[0].id + 1) : 0, native_touch_last_x, native_touch_last_y,
                        ftb_to_pixel_x(native_touch_last_x), ftb_to_pixel_y(native_touch_last_y),
-                       native_touch_hid_reports, native_touch_irq_stats[1],
+                       native_touch_hid_reports, s.keepalives, native_touch_irq_stats[1],
                        native_touch_hid_multi[0], native_touch_hid_multi[1], native_touch_hid_multi[2],
                        native_touch_edge_install[0], native_touch_edge_stats[1], native_touch_edge_stats[2]);
             }
@@ -497,20 +521,27 @@ static void touchThread(void *, wait_result_t) {
         report(*s);
         printf("[fuxi-touch] ready: irqArmed=%u dma=%d fifo_dis=%d smmu=%d/%d\n",
                irqArmed ? 1u : 0u, s->spi.use_dma, s->spi.info.fifo_disabled, s->smmuSlot, s->smmuBank);
+        nanoseconds_to_absolutetime(15000000ull, &s->keepaliveIntervalAbs);
         uint32_t seen = gTouchIrqEvents;
         unsigned tick = 0;
         for (;;) {
             native_touch_loop_step = 1;
             if (irqArmed) {
-                assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, 100, kMillisecondScale);
+                const uint32_t waitMs = native_touch_contacts ? 16u : 500u;
+                assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, waitMs, kMillisecondScale);
                 if (gTouchIrqEvents != seen || lineLow(*s)) clear_wait(current_thread(), THREAD_AWAKENED);
                 else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++s->idleWakes;
                 seen = gTouchIrqEvents;
-                if (!lineLow(*s)) {if ((++tick & 63) == 0) rows(*s); continue;}
+                if (!lineLow(*s)) {
+                    maybeKeepalive(*s);
+                    if ((++tick & 63) == 0) rows(*s);
+                    continue;
+                }
             } else {
                 IOSleep(pollOnly ? 8 : 10);
             }
             if (!drain(*s)) break;
+            maybeKeepalive(*s);
             if ((++tick & 15) == 0) rows(*s);
         }
     } while (0);

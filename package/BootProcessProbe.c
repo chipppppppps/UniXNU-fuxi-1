@@ -32,10 +32,6 @@ extern task_t proc_task(proc_t);
 extern void proc_name(int pid, char *buf, int size);
 extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
 extern uint64_t recount_thread_time_mach(struct thread *thread);
-extern int fuxi_pref_lookup_reply(int pid, uint64_t tid, uint32_t rport, uint32_t dport,
-    int *peer_pid_out, char *peer_name_out, size_t name_sz,
-    uint32_t *msgid_out, uint64_t *age_ms_out);
-extern void fuxi_pref_dump_recent(int pid, uint64_t tid);
 
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U << 0)
@@ -46,7 +42,6 @@ extern void fuxi_pref_dump_recent(int pid, uint64_t tid);
 #define FUXI_WATCHED 8
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
-#define FUXI_BT_FRAMES 12
 
 static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"SpringBoard",
@@ -55,7 +50,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"kbd",
 	"Spotlight",
 	"Preferences",
-	"MobileNotes",
+	"audiomxd",
 	"iconservicesagent",
 };
 
@@ -103,15 +98,12 @@ struct fuxi_watch_row {
 	uint64_t main_pc;
 	uint64_t main_lr;
 	uint64_t main_fp;
+	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
 	unsigned main_dest_port;
 	unsigned main_rcv_port;
 	int main_peer_pid;
-	/* User backtrace for non-idle main thread */
-	uint64_t main_image;
-	unsigned bt_count;
-	uint64_t bt_frames[FUXI_BT_FRAMES];
 	/* Hottest non-main thread in this watched process */
 	int has_hot;
 	uint64_t hot_tid;
@@ -121,6 +113,16 @@ struct fuxi_watch_row {
 	int64_t hot_trap;
 	uint64_t hot_pc;
 	uint64_t hot_lr;
+	uint64_t hot_fp;
+	/* High-priority / mutex-blocked threads (for diagnosing backboardd render-server deadlocks) */
+	unsigned blk_count;
+	uint64_t blk_tid[4];
+	unsigned blk_state[4];
+	int blk_pri[4];
+	int64_t blk_trap[4];
+	uint64_t blk_pc[4];
+	uint64_t blk_lr[4];
+	uint64_t blk_fp[4];
 };
 
 struct fuxi_snap_ctx {
@@ -136,39 +138,6 @@ static struct fuxi_prev_thr gPrevThr[FUXI_PREV_SLOTS];
 static struct fuxi_snap_ctx gSnap;
 static uint32_t gSnapGen;
 static unsigned gSnapBusy;
-static int gLastPrefDumpedPid;
-
-static int
-fuxi_user_valid(uint64_t addr, unsigned size)
-{
-	return addr >= 4096ULL && addr < (1ULL << 47) && size <= (1ULL << 47) - addr;
-}
-
-static unsigned
-fuxi_walk_user_bt(vm_map_t map, uint64_t fp, uint64_t *out, unsigned max_frames)
-{
-	unsigned n = 0;
-	for (; n < max_frames && fp; ++n) {
-		uint64_t pair[2] = {0, 0};
-		if (!fuxi_user_valid(fp, sizeof(pair)) || (fp & 15ULL)) {
-			break;
-		}
-		if (vm_map_read_user(map, fp, pair, sizeof(pair)) != KERN_SUCCESS) {
-			break;
-		}
-		uint64_t ret = FUXI_STRIP_PC(pair[1]);
-		if (!ret || !fuxi_user_valid(ret, 4)) {
-			break;
-		}
-		out[n] = ret;
-		if (!pair[0] || pair[0] <= fp || pair[0] - fp > 1048576ULL) {
-			++n;
-			break;
-		}
-		fp = pair[0];
-	}
-	return n;
-}
 
 static uint64_t
 prev_thr_delta(uint64_t tid, uint64_t now_cpu, uint32_t gen)
@@ -260,6 +229,46 @@ mach_to_ms(uint64_t ticks)
 	return ns / 1000000ULL;
 }
 
+
+extern proc_t proc_find(int pid);
+extern void bsd_getthreadname(void *uth, char *buffer);
+extern int proc_rele(proc_t p);
+extern vm_map_t get_task_map_reference(task_t);
+extern void vm_map_deallocate(vm_map_t map);
+extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_address_t src_addr, void *dst_p, vm_size_t size);
+static void
+fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
+{
+	proc_t p = proc_find(pid);
+	if (!p) {
+		return;
+	}
+	task_t task = proc_task(p);
+	vm_map_t map = task ? get_task_map_reference(task) : NULL;
+	if (map) {
+		char line[400];
+		int at = snprintf(line, sizeof(line), "[fuxi-ui]   %s[%d] stack:", name, pid);
+		for (int depth = 0; depth < 14 && fp && !(fp & 0xf) && at < (int)sizeof(line) - 20; ++depth) {
+			uint64_t frame[2] = {0, 0};
+			if (vm_map_read_user(map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+				break;
+			}
+			const uint64_t ret = FUXI_STRIP_PC(frame[1]);
+			if (!ret) {
+				break;
+			}
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %llx", (unsigned long long)ret);
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		printf("%s\n", line);
+		vm_map_deallocate(map);
+	}
+	proc_rele(p);
+}
+
 static int
 scan_proc(proc_t p, void *arg)
 {
@@ -284,7 +293,6 @@ scan_proc(proc_t p, void *arg)
 	const unsigned slide = task->task_shared_region_slide;
 	ipc_space_t space = NULL;
 	vm_map_t map = NULL;
-	uint64_t images_addr = 0;
 	if (widx >= 0) {
 		if (task->itk_space) {
 			space = task->itk_space;
@@ -293,7 +301,6 @@ scan_proc(proc_t p, void *arg)
 		if (task->map) {
 			map = task->map;
 			vm_map_reference(map);
-			images_addr = task_get_all_image_info_addr(task);
 		}
 	}
 
@@ -315,11 +322,10 @@ scan_proc(proc_t p, void *arg)
 		if (visited++ >= 128) {
 			break;
 		}
+		// fuxi: read without the thread's sched_lock. simple_lock_try on it panicked "Invalid spinlock" (lck_spin_try_lock_nopreempt,
+		// locks_arm.c:343) on every boot with this snapshot enabled. The task lock held here keeps the thread on task->threads and its
+		// memory alive; the fields are diagnostics only, so a torn value is acceptable.
 		bool irq = ml_set_interrupts_enabled(false);
-		if (!simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
-			ml_set_interrupts_enabled(irq);
-			continue;
-		}
 		const uint64_t tid = thread->thread_id;
 		const unsigned st = (unsigned)thread->state;
 		const int pri = thread->sched_pri;
@@ -340,8 +346,18 @@ scan_proc(proc_t p, void *arg)
 			dest_port = (unsigned)get_saved_state_reg(upcb, 3);
 			rcv_port = (unsigned)(get_saved_state_reg(upcb, 5) >> 32);
 		}
-		thread_unlock(thread);
 		ml_set_interrupts_enabled(irq);
+		// Probe: the GPU addon plugin names a parked thread "fx ..." with its status bar hook state (build-fuxi-gpu-addon.py).
+		if (wr) {
+			void *uth = get_bsdthread_info(thread);
+			if (uth) {
+				char tname[64] = "";
+				bsd_getthreadname(uth, tname);
+				if (tname[0] == 'f' && tname[1] == 'x' && tname[2] == ' ') {
+					strlcpy(wr->fx, tname, sizeof(wr->fx));
+				}
+			}
+		}
 
 		const uint64_t delta = prev_thr_delta(tid, now_cpu, ctx->gen);
 		if (delta && !(st & TH_IDLE)) {
@@ -379,15 +395,28 @@ scan_proc(proc_t p, void *arg)
 				wr->main_opt = opt;
 				wr->main_dest_port = dest_port;
 				wr->main_rcv_port = rcv_port;
-			} else if (delta > wr->hot_delta_mach) {
-				wr->has_hot = 1;
-				wr->hot_tid = tid;
-				wr->hot_delta_mach = delta;
-				wr->hot_state = st;
-				wr->hot_pri = pri;
-				wr->hot_trap = trap;
-				wr->hot_pc = pc;
-				wr->hot_lr = lr;
+			} else {
+				if (delta > wr->hot_delta_mach) {
+					wr->has_hot = 1;
+					wr->hot_tid = tid;
+					wr->hot_delta_mach = delta;
+					wr->hot_state = st;
+					wr->hot_pri = pri;
+					wr->hot_trap = trap;
+					wr->hot_pc = pc;
+					wr->hot_lr = lr;
+					wr->hot_fp = fp;
+				}
+				if (widx == 1 && wr->blk_count < 4 && (trap == 301 || (pri >= 50 && trap != -47))) {
+					unsigned bi = wr->blk_count++;
+					wr->blk_tid[bi] = tid;
+					wr->blk_state[bi] = st;
+					wr->blk_pri[bi] = pri;
+					wr->blk_trap[bi] = trap;
+					wr->blk_pc[bi] = pc;
+					wr->blk_lr[bi] = lr;
+					wr->blk_fp[bi] = fp;
+				}
 			}
 		}
 	}
@@ -409,20 +438,8 @@ scan_proc(proc_t p, void *arg)
 		is_release(space);
 	}
 
-	/* Walk user stack for non-idle watched UI main threads (especially stuck Preferences). */
-	if (wr && wr->has_main && map && wr->main_fp && wr->main_pri > 4 &&
-	    !(wr->main_trap == -47 && wr->main_opt == 0x507000806ULL) &&
-	    !(widx == 7 && wr->main_trap == 410)) {
-		uint64_t info[2] = {0, 0}, image[3] = {0, 0, 0};
-		if (fuxi_user_valid(images_addr, sizeof(info)) &&
-		    vm_map_read_user(map, images_addr, info, sizeof(info)) == KERN_SUCCESS &&
-		    (unsigned)(info[0] >> 32) && fuxi_user_valid(info[1], sizeof(image)) &&
-		    vm_map_read_user(map, info[1], image, sizeof(image)) == KERN_SUCCESS &&
-		    fuxi_user_valid(image[0], 32)) {
-			wr->main_image = image[0];
-		}
-		wr->bt_count = fuxi_walk_user_bt(map, wr->main_fp, wr->bt_frames, FUXI_BT_FRAMES);
-	}
+	/* The main thread's user call chain is walked when the row is printed (fuxi_print_user_stack), so nothing
+	 * is collected here: the walk costs a vm_map_read_user per frame and only a blocked main thread needs it. */
 	if (map) {
 		vm_map_deallocate(map);
 	}
@@ -501,33 +518,14 @@ fuxi_stall_diag_tick(unsigned sec)
 		    peer_buf, w->main_peer_pid, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
-
-		if (i == 5 && w->main_trap == -47 && w->main_opt != 0x507000806ULL) {
-			int ppid = -1;
-			char pname[20] = "?";
-			uint32_t msgid = 0;
-			uint64_t age_ms = 0;
-			const int match = fuxi_pref_lookup_reply(w->pid, w->main_tid,
-			    w->main_rcv_port, w->main_dest_port, &ppid, pname, sizeof(pname),
-			    &msgid, &age_ms);
-			printf("[fuxi-pref-wait] Preferences[%d] match=%d rp=0x%x dp=0x%x -> peer=%s[%d] id=0x%x age=%llums\n",
-			    w->pid, match, w->main_rcv_port, w->main_dest_port,
-			    pname, ppid, msgid, (unsigned long long)age_ms);
-			if (gLastPrefDumpedPid != w->pid) {
-				gLastPrefDumpedPid = w->pid;
-				fuxi_pref_dump_recent(w->pid, w->main_tid);
-			}
+		// Probe: the main thread's user call chain (frame records x29 -> {fp, lr}), read here without any lock held, to name what a
+		// blocked main thread (Preferences waiting in mach_msg) waits for. Addresses are slid; subtract slide= to symbolize.
+		if (w->fx[0]) {
+			printf("[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
 		}
-
-		if (w->bt_count) {
-			printf("[fuxi-bt] %s[%d] img=0x%llx slide=0x%x raw:",
-			    kWatchedProcs[i], w->pid, (unsigned long long)w->main_image, w->slide);
-			for (unsigned f = 0; f < w->bt_count; ++f) {
-				printf(" 0x%llx", (unsigned long long)w->bt_frames[f]);
-			}
-			printf("\n");
+		if (w->main_fp && w->main_trap == -47) {
+			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
 		}
-
 		if (gSnap.gen > 1 && w->has_hot) {
 			const uint64_t hot_ms = mach_to_ms(w->hot_delta_mach);
 			if (hot_ms >= 200) {
@@ -536,6 +534,21 @@ fuxi_stall_diag_tick(unsigned sec)
 				    w->hot_state, w->hot_pri, (unsigned long long)hot_ms,
 				    (long long)w->hot_trap, (unsigned long long)w->hot_pc,
 				    (unsigned long long)w->hot_lr);
+				if (w->hot_fp && (i == 1 || w->hot_trap == 301)) {
+					fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->hot_fp);
+				}
+			}
+		}
+		if (i == 1 && w->blk_count && gSnap.watched[0].present &&
+		    gSnap.watched[0].main_trap == -47 && gSnap.watched[0].main_peer_pid == w->pid) {
+			for (unsigned bi = 0; bi < w->blk_count; ++bi) {
+				printf("[fuxi-ui]   backboardd[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
+				    w->pid, bi, (unsigned long long)w->blk_tid[bi],
+				    w->blk_state[bi], w->blk_pri[bi], (long long)w->blk_trap[bi],
+				    (unsigned long long)w->blk_pc[bi], (unsigned long long)w->blk_lr[bi]);
+				if (w->blk_fp[bi]) {
+					fuxi_print_user_stack("backboardd-blk", w->pid, w->blk_fp[bi]);
+				}
 			}
 		}
 	}

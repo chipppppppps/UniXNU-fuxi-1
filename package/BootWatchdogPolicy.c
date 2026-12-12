@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Explicit temporary bring-up policy for an unavailable watchdog backend and
-// heavy first-boot daemons (watchdogd, fairplayd.A2, adid, etc.).
+// heavy first-boot daemons (watchdogd, fairplayd.A2, etc.).
 // Runs after writable scratch Data mounts, before the unchanged launchd exec.
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -17,15 +17,16 @@ static const char policy_head[] =
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 static const char lite_jobs[] =
- "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
+ "com.apple.locationd,com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
- "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
+ "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
- "com.apple.coresymbolicationd,com.apple.cameracaptured,com.apple.fairplayd.H2,com.apple.aonsensed,"
- "com.apple.fskitd,com.apple.fskit.fskitd,com.apple.FSKit.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd";
+ "com.apple.coresymbolicationd,com.apple.aonsensed,"
+ "com.apple.filesystems.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,"
+ "com.apple.lskdd,com.apple.airplayd";
 
 static char policy[4096], jobs[200], enable_jobs[200];
 volatile int sheng_watchdog_policy_status = -1;

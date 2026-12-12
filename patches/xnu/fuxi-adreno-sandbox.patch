@@ -31,7 +31,7 @@ index 0d9c70a..f256633 100644
 +native_adreno_connect_granted(io_object_t obj)
 +{
 +	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
-+	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
++	return client && (0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient") || 0 == strcmp(client->getMetaClass()->getClassName(), "ShengAudioUserClient"));
 +}
 +
  kern_return_t
