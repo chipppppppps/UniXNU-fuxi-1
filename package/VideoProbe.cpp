@@ -678,10 +678,41 @@ bool start()
 }  // namespace
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
+
+// fuxi: no sheng log reader on this board; export the VPU state to the serial console whenever a value changes
+// (every 2 s for the first minute, then every 30 s; one row every 2 minutes regardless), like fuxiAdspLog.
+static void fuxiVideoLog(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "fuxi-video-log");
+    int32_t last[24] = {}, lastAlloc[5] = {};
+    uint32_t lastFwLines = 0, lastFwErrors = 0;
+    char lastText[128] = "";
+    for (unsigned tick = 0;; ++tick) {
+        IOSleep(tick < 30 ? 2000 : 30000);
+        int32_t s[24], a[5];
+        for (unsigned i = 0; i < 24; ++i) s[i] = native_video_stats[i];
+        for (unsigned i = 0; i < 5; ++i) a[i] = native_video_alloc[i];
+        bool changed = strncmp(lastText, native_video_text, sizeof lastText) != 0 ||
+                       native_video_fw_lines != lastFwLines || native_video_fw_errors != lastFwErrors;
+        for (unsigned i = 0; i < 24; ++i) if (s[i] != last[i]) changed = true;
+        for (unsigned i = 0; i < 5; ++i) if (a[i] != lastAlloc[i]) changed = true;
+        if (!changed && tick % (tick < 30 ? 15 : 4)) continue;
+        memcpy(last, s, sizeof s); memcpy(lastAlloc, a, sizeof a);
+        lastFwLines = native_video_fw_lines; lastFwErrors = native_video_fw_errors;
+        strlcpy(lastText, native_video_text, sizeof lastText);
+        printf("[video] st %d err %d bank/asid/out %#x irq %d passes %d core %d syserr %d rec %d susp %d res %d fw %d "
+               "vcc %#x scm %d/%d rpmh %#x tbl %d mapped %d bufs %d alloc %d/%d/%d/%d/%#x fwlog %u fwerr %u \"%.80s\"\n",
+               s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15],
+               s[16], s[17], a[0], a[1], a[2], a[3], a[4], lastFwLines, lastFwErrors, native_video_text);
+        if (lastFwErrors) printf("[video fw] %.160s\n", native_video_fw_error[0]);
+    }
+}
+
 extern "C" void sheng_video_probe(void)
 {
     unsigned enabled = 1;   /* sheng-video=0 leaves the VPU off and VideoToolbox its own codecs */
     PE_parse_boot_argn("sheng-video", &enabled, sizeof enabled);
     if (!enabled) return;
+    thread_t logThread = nullptr;
+    if (kernel_thread_start(fuxiVideoLog, nullptr, &logThread) == KERN_SUCCESS) thread_deallocate(logThread);
     if (start() && qcom_iris_video_publish) qcom_iris_video_publish();
 }
