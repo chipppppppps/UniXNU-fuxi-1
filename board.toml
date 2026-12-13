@@ -282,6 +282,11 @@ model = "V57AP"
 # Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
 "ui-reachability" = 1
 "ui-pip" = 1
+# Dynamic Island geometry (syscfg isnl): with subtype 2622 and the 402pt canvas
+# already island-shaped, this /product node is what lets SpringBoard render
+# SystemAperture. 144 is the value verified on island models by vphone-cli;
+# the capsule renders centered (Xiaomi 13 punch hole stays separate).
+"island-notch-location" = 144
 
 [adt.product.bytes]
 # Native Apple DeviceTree /product/display-corner-radius read by libMobileGestalt!0x1af9f3c30
