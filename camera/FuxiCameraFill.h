@@ -32,6 +32,7 @@ enum {
     FUXI_PIXFMT_BP12 = 0x62703132u, /* 'bp12' 12-bit packed Bayer */
     FUXI_PIXFMT_BP14 = 0x62703134u, /* 'bp14' 14-bit packed Bayer */
     FUXI_PIXFMT_RGGB = 0x72676762u, /* 'rggb' Bayer RGGB */
+    FUXI_PIXFMT_BXC8 = 0x62786338u, /* 'bxc8' kCVPixelFormatType_VersatileSenselArray10CompandedIn8 */
 };
 
 static inline int fuxi_camera_is_10bit_biplanar(uint32_t pixfmt) {
