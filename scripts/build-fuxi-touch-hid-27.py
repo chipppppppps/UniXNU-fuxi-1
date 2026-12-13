@@ -310,6 +310,8 @@ def main():
     touch_inc = ['-I', pkg, '-I', fts_refer, '-I', geni_spi_dir]
     compile_from_record(cxx_rec, pkg / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', extra=['-I', pkg], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiTouchProbe.cpp', OUT / 'FuxiTouchProbe.o', extra=touch_inc, is_cpp=True)
+    # IR blaster probe (boot-arg ir-test=1..4, QUP2 SE1 ir-spi via QcomGeniSpi; no-op when unset).
+    compile_from_record(cxx_rec, pkg / 'FuxiIrProbe.cpp', OUT / 'FuxiIrProbe.o', extra=touch_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiButtonProbe.cpp', OUT / 'FuxiButtonProbe.o', extra=['-I', pkg], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiHapticsProbe.cpp', OUT / 'FuxiHapticsProbe.o', extra=['-I', pkg], is_cpp=True)
     # Panel brightness (DSI DCS, boot-arg backlight=1): the service's static initializer runs from FuxiBacklightProbe between
@@ -438,6 +440,7 @@ def main():
         *hid_event_bind_objs,
         OUT / 'HidInputProbe.o',
         OUT / 'FuxiTouchProbe.o',
+        OUT / 'FuxiIrProbe.o',
         OUT / 'FuxiButtonProbe.o',
         OUT / 'FuxiHapticsProbe.o',
         OUT / 'FuxiBacklight.late.o',
