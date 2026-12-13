@@ -1,0 +1,51 @@
+# 放到 Fork 仓库的 .github/workflows/qq-notify.yml
+# 需要的 GitHub Secrets（Settings → Secrets and variables → Actions）：
+#   QQ_APP_ID       QQ 开放平台机器人的 AppID
+#   QQ_APP_SECRET   QQ 开放平台机器人的 AppSecret
+#   QQ_USER_OPENID  绑定后机器人回复的 user_openid（send 模式需要）
+# 凭据只存在 GitHub Secrets 里，不进代码、不进日志。
+name: qq-notify
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "listen=绑定(等你私聊机器人) / send=推送一条进度"
+        type: choice
+        options: [send, listen]
+        default: send
+      message:
+        description: "send 模式要推送的进度文本"
+        type: string
+        required: false
+        default: "UniXNU-fuxi 进度测试：机器人已连通 ✅"
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install websockets (listen mode)
+        if: inputs.mode == 'listen'
+        run: pip install --quiet websockets
+      - name: Send progress to QQ
+        if: inputs.mode == 'send'
+        env:
+          QQ_APP_ID: ${{ secrets.QQ_APP_ID }}
+          QQ_APP_SECRET: ${{ secrets.QQ_APP_SECRET }}
+          QQ_USER_OPENID: ${{ secrets.QQ_USER_OPENID }}
+          QQ_MESSAGE: ${{ inputs.message }}
+        run: python3 tools/qq_notify.py send "$QQ_MESSAGE"
+      - name: Listen for binding message
+        if: inputs.mode == 'listen'
+        env:
+          QQ_APP_ID: ${{ secrets.QQ_APP_ID }}
+          QQ_APP_SECRET: ${{ secrets.QQ_APP_SECRET }}
+        run: python3 tools/qq_notify.py listen 600
