@@ -246,7 +246,7 @@ void irThread(void *, wait_result_t) {
         for (unsigned shot = 0; shot < 3; ++shot) {
             r = geni_spi_transfer(&s.spi, frame, nullptr, frameBytes, 0);
             native_ir_stats[10] = r;
-            if (!r) native_ir_stats[9]++;
+            if (!r) native_ir_stats[9] = native_ir_stats[9] + 1;
             printf("[fuxi-ir] shot %u rc=%d bytes=%u tx_in=%u snap_irq=%08x snap_status=%08x\n", shot, r,
                    frameBytes, s.spi.last_tx_in, s.spi.snap_irq, s.spi.snap_status);
             if (r) break;   // driver already cancelled/aborted the engine on timeout
