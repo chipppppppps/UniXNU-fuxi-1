@@ -68,7 +68,7 @@ jobs:
               command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
             done
           else
-            brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup openssl@3 blacktop/tap/ipsw
+            brew install dtc erofs-utils llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup openssl@3 blacktop/tap/ipsw
             {
               echo "$HOME/.cargo/bin"
               echo "/opt/homebrew/opt/llvm/bin"
