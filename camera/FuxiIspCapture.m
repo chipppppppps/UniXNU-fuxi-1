@@ -507,6 +507,71 @@ static NSMutableDictionary *fuxi_make_frame_metadata(bool isFront, int32_t fmtId
     }];
 }
 
+static NSDictionary *fuxi_color_info_for_output(const FuxiStreamStorage *st, NSString *outID) {
+    uint32_t pixfmt = FUXI_PIXFMT_420F;
+    int32_t width = 1280;
+    int32_t height = 720;
+    int32_t colorSpace = 0;
+
+    if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, CFSTR("ColorSpace"))) {
+        CFTypeRef csVal = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, CFSTR("ColorSpace"));
+        if (csVal && [(__bridge id)csVal respondsToSelector:@selector(intValue)]) {
+            colorSpace = [(__bridge id)csVal intValue];
+        }
+    }
+    if (st->outputConfigs) {
+        NSDictionary *allCfgs = (__bridge NSDictionary *)st->outputConfigs;
+        id rawCfg = [allCfgs isKindOfClass:NSDictionary.class] ? allCfgs[outID] : nil;
+        if ([rawCfg isKindOfClass:NSDictionary.class]) {
+            NSDictionary *cfg = (NSDictionary *)rawCfg;
+            id fObj = cfg[@"PixelFormat"] ?: cfg[@"OutputPixelFormat"];
+            id wObj = cfg[@"Width"] ?: cfg[@"OutputWidth"];
+            id hObj = cfg[@"Height"] ?: cfg[@"OutputHeight"];
+            id csObj = cfg[@"ColorSpace"];
+            if ([fObj respondsToSelector:@selector(unsignedIntValue)]) pixfmt = [fObj unsignedIntValue];
+            if ([wObj respondsToSelector:@selector(intValue)]) width = [wObj intValue];
+            if ([hObj respondsToSelector:@selector(intValue)]) height = [hObj intValue];
+            if ([csObj respondsToSelector:@selector(intValue)]) colorSpace = [csObj intValue];
+        }
+    }
+
+    /* Matches CMCapture!+[BWVideoFormat colorSpacePropertiesWithSourceColorSpace:...] (0x1b047cb6c)
+     * and +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:] (0x1b05551a4) checked
+     * via isEqualToDictionary: in BWMultiStreamCameraSourceNode.m:15578 (sub_1b048b908 -> sub_1b048bb84). */
+    CFStringRef primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
+    CFStringRef matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+    CFStringRef transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+
+    if (pixfmt == FUXI_PIXFMT_420V) {
+        int32_t maxDim = (width > height) ? width : height;
+        if (maxDim >= 960) {
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            if (colorSpace == 1) primaries = kCVImageBufferColorPrimaries_P3_D65;
+        }
+    } else if (pixfmt == FUXI_PIXFMT_420F) {
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+        if (colorSpace == 1) primaries = kCVImageBufferColorPrimaries_P3_D65;
+    } else if (fuxi_camera_is_10bit_biplanar(pixfmt) || pixfmt == FUXI_PIXFMT_X422) {
+        if (colorSpace == 3) {
+            primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        } else if (colorSpace == 1) {
+            primaries = kCVImageBufferColorPrimaries_P3_D65;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        } else {
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+        }
+    }
+
+    return @{
+        (__bridge NSString *)kCVImageBufferColorPrimariesKey: (__bridge NSString *)primaries,
+        (__bridge NSString *)kCVImageBufferYCbCrMatrixKey: (__bridge NSString *)matrix,
+        (__bridge NSString *)kCVImageBufferTransferFunctionKey: (__bridge NSString *)transfer,
+    };
+}
+
 /* Exact 6 CoreVideo keys required by CMCapture!-[BWFigVideoCaptureDevice sensorRawPixelFormat]
  * (0x1b0481268 -> sub_1b0481330, verified via zword GOT resolution) and FigCaptureSession.m:10539.
  * PixelFormatType = 'bxc8' (kCVPixelFormatType_VersatileSenselArray10CompandedIn8), verified in
@@ -674,6 +739,12 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
             uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED) + 1ULL;
             NSMutableDictionary *meta = fuxi_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
             CVBufferSetAttachment(pb, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
+                                  kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+                                  kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
                                   kCVAttachmentMode_ShouldPropagate);
 
             bool sentThisOut = false;
@@ -843,24 +914,24 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
     } else if ([k isEqualToString:@"WhiteBalanceGain"]) {
         val = CFBridgingRetain(@{ @"Red": @1.0f, @"Green": @1.0f, @"Blue": @1.0f });
     } else if ([k isEqualToString:@"SupportedColorSpaces"]) {
-        val = CFBridgingRetain(@[ @0, @1 ]);
+        val = CFBridgingRetain(@[ @0 ]);
     } else if ([k isEqualToString:@"VideoOutputsColorInfo"]) {
-        NSDictionary *colorInfo = @{
-            (__bridge NSString *)kCVImageBufferYCbCrMatrixKey: (__bridge NSString *)kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-            (__bridge NSString *)kCVImageBufferColorPrimariesKey: (__bridge NSString *)kCVImageBufferColorPrimaries_ITU_R_709_2,
-            (__bridge NSString *)kCVImageBufferTransferFunctionKey: (__bridge NSString *)kCVImageBufferTransferFunction_ITU_R_709_2,
-        };
-        val = CFBridgingRetain(@{
-            @"PrimaryScaler": colorInfo,
-            @"SecondaryScaler": colorInfo,
-            @"IntermediateTap": colorInfo,
-            @"StillImage": colorInfo,
-            @"StillImageIntermediateTap": colorInfo,
-            @"StillImageRaw": colorInfo,
-            @"Raw": colorInfo,
-            @"ProResRaw": colorInfo,
-            @"HueMap": colorInfo,
-        });
+        NSArray<NSString *> *outs = @[
+            @"PrimaryScaler",
+            @"SecondaryScaler",
+            @"IntermediateTap",
+            @"StillImage",
+            @"StillImageIntermediateTap",
+            @"StillImageRaw",
+            @"Raw",
+            @"ProResRaw",
+            @"HueMap",
+        ];
+        NSMutableDictionary *colorMap = [NSMutableDictionary dictionaryWithCapacity:outs.count];
+        for (NSString *outID in outs) {
+            colorMap[outID] = fuxi_color_info_for_output(st, outID);
+        }
+        val = CFBridgingRetain([colorMap copy]);
     } else if ([k isEqualToString:@"StyleEngineConfigurations"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
             CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
@@ -1170,6 +1241,31 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
             NSDictionary *merged = fuxi_merge_output_configs(st->outputConfigs, value);
             if (st->outputConfigs) CFRelease(st->outputConfigs);
             st->outputConfigs = CFBridgingRetain(merged);
+            NSMutableString *summary = [NSMutableString string];
+            for (NSString *outID in @[ @"PrimaryScaler", @"SecondaryScaler", @"StillImage" ]) {
+                id rawCfg = merged[outID];
+                if ([rawCfg isKindOfClass:NSDictionary.class]) {
+                    NSDictionary *cfg = (NSDictionary *)rawCfg;
+                    uint32_t pf = [cfg[@"PixelFormat"] respondsToSelector:@selector(unsignedIntValue)]
+                                      ? [cfg[@"PixelFormat"] unsignedIntValue]
+                                      : 0u;
+                    int32_t w = [cfg[@"Width"] respondsToSelector:@selector(intValue)] ? [cfg[@"Width"] intValue] : 0;
+                    int32_t h = [cfg[@"Height"] respondsToSelector:@selector(intValue)] ? [cfg[@"Height"] intValue] : 0;
+                    uint8_t b0 = (uint8_t)((pf >> 24) & 0xffu);
+                    uint8_t b1 = (uint8_t)((pf >> 16) & 0xffu);
+                    uint8_t b2 = (uint8_t)((pf >> 8) & 0xffu);
+                    uint8_t b3 = (uint8_t)(pf & 0xffu);
+                    [summary appendFormat:@"%s=%c%c%c%c/%dx%d ",
+                                          outID.UTF8String,
+                                          (b0 >= 32 && b0 < 127) ? (char)b0 : '?',
+                                          (b1 >= 32 && b1 < 127) ? (char)b1 : '?',
+                                          (b2 >= 32 && b2 < 127) ? (char)b2 : '?',
+                                          (b3 >= 32 && b3 < 127) ? (char)b3 : '?',
+                                          w, h];
+                }
+            }
+            fuxi_cam_log("stream(%s) VideoOutputConfigurations %s",
+                         st->isFront ? "Front" : "Back", summary.UTF8String);
         }
     } else if ([k isEqualToString:@"VideoOutputHandlers"]) {
         fuxi_cf_replace(&st->outputHandlers, value);
