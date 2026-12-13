@@ -35,7 +35,8 @@ extern "C" {volatile int32_t native_ir_stats[16];}
 namespace {
 constexpr uint64_t kSeBase = 0x00884000ULL;        // QUP2 SE1 (ir-spi)
 constexpr uint64_t kWrapperBase = 0x008c0000ULL;   // QUP2 wrapper
-constexpr unsigned kGpioMiso = 60, kGpioMosi = 61, kGpioClk = 62, kGpioCs = 63;
+constexpr unsigned kGpioMiso = 60, kGpioMosi = 61;
+[[maybe_unused]] constexpr unsigned kGpioClk = 62, kGpioCs = 63;  // configured via pin loop offsets
 constexpr unsigned kFuncQup2Se1 = 1;               // qup2_se1_l0..l3 function slot (as QUP1 SE4 touch)
 constexpr uint32_t kVote2 = 0x52010;               // gcc vote register for QUP2 (AudioProbe kVote2)
 // AudioProbe votes bits 0..4 for wrap2 core + SE0; the s1 branch bit is not recorded anywhere in-tree,
