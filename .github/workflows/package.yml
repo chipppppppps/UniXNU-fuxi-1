@@ -230,6 +230,7 @@ jobs:
             --bluetooth \
             --appsync \
             --appleid \
+            --video \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "$assets/os-launchd.plist" \
             --os-bluetoothd "$assets/bluetoothd" \
