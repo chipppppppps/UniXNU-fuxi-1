@@ -507,6 +507,91 @@ static NSMutableDictionary *fuxi_make_frame_metadata(bool isFront, int32_t fmtId
     }];
 }
 
+static NSDictionary *fuxi_color_info_for_params(NSString *outID,
+                                                uint32_t pixfmt,
+                                                int32_t width,
+                                                int32_t height,
+                                                int32_t colorSpace) {
+    /* Exact match for CMCapture!+[BWVideoFormat colorSpacePropertiesWithSourceColorSpace:...]
+     * (0x1b047cb6c), sub_1b047abcc (isFullRange), sub_1b0465710 (is422_10bit),
+     * sub_1b0480410 (StillImage firmware override), and
+     * +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:] (0x1b05551a4),
+     * checked via isEqualToDictionary: in BWMultiStreamCameraSourceNode.m:15572/15578/15588. */
+    const bool isWideColor = (colorSpace == 1 || colorSpace == 2 || colorSpace == 5);
+    const bool isStillOut = ([outID isEqualToString:@"StillImage"] ||
+                             [outID isEqualToString:@"StillImageIntermediateTap"]);
+
+    CFStringRef primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
+    CFStringRef matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+    CFStringRef transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+
+    if (pixfmt == FUXI_PIXFMT_420V) {
+        int32_t maxDim = (width > height) ? width : height;
+        if (maxDim >= 960) {
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            if (isWideColor) primaries = kCVImageBufferColorPrimaries_P3_D65;
+        }
+    } else if (pixfmt == FUXI_PIXFMT_420F) {
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+        if (isWideColor) primaries = kCVImageBufferColorPrimaries_P3_D65;
+    } else if (pixfmt == FUXI_PIXFMT_XF20) {
+        /* 'xf20' is 10-bit 4:2:0 full-range (sub_1b047abcc('xf20')==1, sub_1b0465710==0).
+         * For StillImage with usesFirmwareStillImageOutput && stillImageOutputRequires10BitPixelFormat,
+         * sub_1b0480410 returns case 1 (709/601/709) for sRGB and case 3 (P3/601/709) for wide color. */
+        if (isStillOut) {
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+            if (isWideColor) primaries = kCVImageBufferColorPrimaries_P3_D65;
+        } else if (colorSpace == 3) {
+            primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        } else if (isWideColor) {
+            primaries = kCVImageBufferColorPrimaries_P3_D65;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        } else {
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+        }
+    } else if (pixfmt == FUXI_PIXFMT_X420) {
+        /* 'x420' is 10-bit 4:2:0 video-range (sub_1b047abcc('x420')==0, sub_1b0465710==0).
+         * sub_1b0480410 maps StillImage wide-color to case 7 (P3/601/HLG) and sRGB to case 1. */
+        if (isStillOut) {
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+            if (isWideColor) {
+                primaries = kCVImageBufferColorPrimaries_P3_D65;
+                transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+            }
+        } else if (colorSpace == 3) {
+            primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        } else if (isWideColor) {
+            primaries = kCVImageBufferColorPrimaries_P3_D65;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        }
+    } else if (pixfmt == FUXI_PIXFMT_X422) {
+        /* 'x422' is 10-bit 4:2:2 video-range (sub_1b0465710('x422')==1 -> case 2 for sRGB). */
+        if (colorSpace == 3) {
+            primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        } else if (isWideColor) {
+            primaries = kCVImageBufferColorPrimaries_P3_D65;
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        } else {
+            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+        }
+    }
+
+    return @{
+        (__bridge NSString *)kCVImageBufferColorPrimariesKey: (__bridge NSString *)primaries,
+        (__bridge NSString *)kCVImageBufferYCbCrMatrixKey: (__bridge NSString *)matrix,
+        (__bridge NSString *)kCVImageBufferTransferFunctionKey: (__bridge NSString *)transfer,
+    };
+}
+
 static NSDictionary *fuxi_color_info_for_output(const FuxiStreamStorage *st, NSString *outID) {
     uint32_t pixfmt = FUXI_PIXFMT_420F;
     int32_t width = 1280;
@@ -535,41 +620,7 @@ static NSDictionary *fuxi_color_info_for_output(const FuxiStreamStorage *st, NSS
         }
     }
 
-    /* Matches CMCapture!+[BWVideoFormat colorSpacePropertiesWithSourceColorSpace:...] (0x1b047cb6c)
-     * and +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:] (0x1b05551a4) checked
-     * via isEqualToDictionary: in BWMultiStreamCameraSourceNode.m:15578 (sub_1b048b908 -> sub_1b048bb84). */
-    CFStringRef primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
-    CFStringRef matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
-    CFStringRef transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
-
-    if (pixfmt == FUXI_PIXFMT_420V) {
-        int32_t maxDim = (width > height) ? width : height;
-        if (maxDim >= 960) {
-            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-            if (colorSpace == 1) primaries = kCVImageBufferColorPrimaries_P3_D65;
-        }
-    } else if (pixfmt == FUXI_PIXFMT_420F) {
-        matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
-        if (colorSpace == 1) primaries = kCVImageBufferColorPrimaries_P3_D65;
-    } else if (fuxi_camera_is_10bit_biplanar(pixfmt) || pixfmt == FUXI_PIXFMT_X422) {
-        if (colorSpace == 3) {
-            primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
-            matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
-            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
-        } else if (colorSpace == 1) {
-            primaries = kCVImageBufferColorPrimaries_P3_D65;
-            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-            transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
-        } else {
-            matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-        }
-    }
-
-    return @{
-        (__bridge NSString *)kCVImageBufferColorPrimariesKey: (__bridge NSString *)primaries,
-        (__bridge NSString *)kCVImageBufferYCbCrMatrixKey: (__bridge NSString *)matrix,
-        (__bridge NSString *)kCVImageBufferTransferFunctionKey: (__bridge NSString *)transfer,
-    };
+    return fuxi_color_info_for_params(outID, pixfmt, width, height, colorSpace);
 }
 
 /* Exact 6 CoreVideo keys required by CMCapture!-[BWFigVideoCaptureDevice sensorRawPixelFormat]
@@ -596,7 +647,6 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
                                                         NSString *outputID,
                                                         NSDictionary *cfg,
                                                         CVPixelBufferPoolRef pool) {
-    (void)outputID;
     uint32_t width = 1280u;
     uint32_t height = 720u;
     uint32_t pixfmt = FUXI_PIXFMT_420F;
@@ -667,12 +717,13 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
         CVPixelBufferUnlockBaseAddress(pb, 0);
     }
 
-    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
-                          kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
-                          kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-                          kCVAttachmentMode_ShouldPropagate);
+    int32_t cs = 0;
+    if ([cfg isKindOfClass:NSDictionary.class] && [cfg[@"ColorSpace"] respondsToSelector:@selector(intValue)]) {
+        cs = [cfg[@"ColorSpace"] intValue];
+    }
+    NSDictionary *colorInfo = fuxi_color_info_for_params(outputID ?: @"PrimaryScaler", actualFmt,
+                                                         (int32_t)actualW, (int32_t)actualH, cs);
+    CVBufferSetAttachments(pb, (__bridge CFDictionaryRef)colorInfo, kCVAttachmentMode_ShouldPropagate);
     return pb;
 }
 
@@ -732,6 +783,12 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
                     pool = (__bridge CVPixelBufferPoolRef)pObj;
                 }
             }
+            if (!pool && [cfg isKindOfClass:NSDictionary.class]) {
+                id pObj = cfg[@"BufferPool"];
+                if (pObj && CFGetTypeID((__bridge CFTypeRef)pObj) == CVPixelBufferPoolGetTypeID()) {
+                    pool = (__bridge CVPixelBufferPoolRef)pObj;
+                }
+            }
 
             CVPixelBufferRef pb = fuxi_create_filled_pixel_buffer(st, outID, cfg, pool);
             if (!pb) continue;
@@ -739,12 +796,6 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
             uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED) + 1ULL;
             NSMutableDictionary *meta = fuxi_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
             CVBufferSetAttachment(pb, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
-                                  kCVAttachmentMode_ShouldPropagate);
-            CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
-                                  kCVAttachmentMode_ShouldPropagate);
-            CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-                                  kCVAttachmentMode_ShouldPropagate);
-            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
                                   kCVAttachmentMode_ShouldPropagate);
 
             bool sentThisOut = false;
