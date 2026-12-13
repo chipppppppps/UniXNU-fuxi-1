@@ -249,11 +249,11 @@ last_lba = 124331002
 lba_bytes = 4096
 
 [adt.root.string]
-"serial-number" = "HPXHP9DMWR"
+"serial-number" = "LQPF2FPNR6"
 "mlb-serial-number" = "HPX244600QXFUXI17"
-"model-number" = "MG6X4"
-"region-info" = "CH/A"
-"regulatory-model-number" = "A3521"
+"model-number" = "MG484"
+"region-info" = "LL/A"
+"regulatory-model-number" = "A3258"
 
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
@@ -282,6 +282,15 @@ model = "V57AP"
 # Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
 "ui-reachability" = 1
 "ui-pip" = 1
+
+[adt.product.bytes]
+# Native Apple DeviceTree /product/display-corner-radius read by libMobileGestalt!0x1af9f3c30
+# (oPeik/9e8lQWMszEjbPzng -> DisplayCornerRadius): 8-byte LE { uint32 numerator, uint32 denominator }.
+# Stock V57AP (iPhone 17) is 62/1 (0x3e, 0x01) = 62 pt, which exposes black corner triangles during
+# SpringBoard app-launch/switcher transitions on Xiaomi 13's smaller ~92 px physical bezel.
+# Setting 24/1 (24.0 pt = 72 px @3x) natively in DeviceTree aligns MobileGestalt, SpringBoard,
+# FrontBoard, and UIKit from boot second 0 before any process or GPU plugin loads.
+"display-corner-radius" = "1800000001000000"
 
 [adt.buttons.string]
 compatible = "buttons"

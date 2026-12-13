@@ -869,9 +869,63 @@ static void fuxiHookImageIOHdr(void) {
         fuxiOrigHdrMetalCtxInit = (id (*)(id, SEL))method_setImplementation(m, (IMP)fuxiHdrMetalCtxInit);
     }
 }
+// Xiaomi 13 (fuxi) has a physically smaller screen corner radius (~92 px on 1080x2400) than
+// iPhone 17 V57AP (62 pt = 186 px on 1206x2622). Alongside native /product/display-corner-radius
+// (24/1 = 24.0 pt in board.toml for MobileGestalt), clamping UIKit/FrontBoard display corner
+// radius getters to 24.0 pt ensures even hardcoded screen-type tables stay behind fuxi's bezel.
+static const CGFloat kFuxiDisplayCornerRadiusMax = 24.0;
+static void fuxiCapDisplayCornerRadius(const char *clsName, const char *selName) {
+    Class cls = objc_getClass(clsName);
+    if (!cls) return;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 2) return;
+    char retType[16] = {};
+    method_getReturnType(m, retType, sizeof retType);
+    if (retType[0] != 'd') return;
+    unsigned count = 0;
+    BOOL own = NO;
+    Method *list = class_copyMethodList(cls, &count);
+    for (unsigned i = 0; i < count; ++i) {
+        if (list[i] == m) { own = YES; break; }
+    }
+    free(list);
+    if (!own) return;
+    __block CGFloat (*orig)(id, SEL) = (CGFloat (*)(id, SEL))method_getImplementation(m);
+    IMP wrapped = imp_implementationWithBlock(^CGFloat(id obj) {
+        CGFloat r = orig(obj, sel);
+        return (r > kFuxiDisplayCornerRadiusMax) ? kFuxiDisplayCornerRadiusMax : r;
+    });
+    method_setImplementation(m, wrapped);
+}
+static void fuxiHookDisplayCornerRadius(void) {
+    static BOOL uiScreenHooked, traitHooked, fbsHooked, windowSceneHooked;
+    if (!uiScreenHooked && objc_getClass("UIScreen")) {
+        uiScreenHooked = YES;
+        fuxiCapDisplayCornerRadius("UIScreen", "_displayCornerRadius");
+        fuxiCapDisplayCornerRadius("UIScreen", "_displayCornerRadiusIgnoringZoom");
+        fuxiCapDisplayCornerRadius("UIScreen", "displayCornerRadius");
+        fuxiCapDisplayCornerRadius("UIScreen", "displayCornerRadiusIgnoringZoom");
+    }
+    if (!traitHooked && objc_getClass("UITraitCollection")) {
+        traitHooked = YES;
+        fuxiCapDisplayCornerRadius("UITraitCollection", "displayCornerRadius");
+    }
+    if (!fbsHooked && objc_getClass("FBSDisplayConfiguration")) {
+        fbsHooked = YES;
+        fuxiCapDisplayCornerRadius("FBSDisplayConfiguration", "emulatedDisplayCornerRadius");
+        fuxiCapDisplayCornerRadius("FBSDisplayConfiguration", "displayCornerRadius");
+    }
+    if (!windowSceneHooked && objc_getClass("UIWindowScene")) {
+        windowSceneHooked = YES;
+        fuxiCapDisplayCornerRadius("UIWindowScene", "_displayCornerRadius");
+        fuxiCapDisplayCornerRadius("UIWindowScene", "displayCornerRadius");
+    }
+}
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     fuxiHookMetalLayer();
     fuxiHookImageIOHdr();
+    fuxiHookDisplayCornerRadius();
     if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
         for (int i = 1; i <= 20; ++i)
@@ -884,9 +938,9 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
         if (!pthread_create(&thread, NULL, fuxiStatusBarReport, NULL)) pthread_detach(thread);
     }
     fuxiHookStatusBars();
-    // StatusKitUI / ImageIO may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
+    // StatusKitUI / ImageIO / UIKit may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
     for (int i = 1; i <= 5; ++i)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); fuxiHookImageIOHdr(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); fuxiHookImageIOHdr(); fuxiHookDisplayCornerRadius(); });
 }
 '''
     return source
@@ -1188,6 +1242,35 @@ def main():
                 )
                 if old_bin_arch in updated:
                     updated = updated.replace(old_bin_arch, new_bin_arch, 1)
+                # Camera: CMImaging -[FigMetalContext initRangeVertex] (24A446 0x1d42eab74) calls
+                # [device newBufferWithBytes:<stack verts> length:0x20 options:0]. The bridge copied the caller's bytes with
+                # mach_vm_read_overwrite(mach_task_self) (NativeMetalHostMapping.rs copy_readable), a task-port kobject RPC that
+                # cameracaptured's sandbox kobject filter refuses, so every FigMetalContext came back without _fullRangeVertexBuf
+                # (FigMetalContext.m:408 -> BWSmartStyleLearningNode.m:450 -12786 -> graph build failure). Metal itself memcpy's the
+                # caller's bytes: do the same for CPU-visible (Shared) buffers and keep the runtime's checked copy for the rest.
+                old_nbwb = (
+                    '- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {\n'
+                    ' if(!bytes)return nil;\n'
+                    ' NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);\n'
+                )
+                new_nbwb = (
+                    '- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {\n'
+                    ' if(!bytes)return nil;\n'
+                    ' if(length && (options&MTLResourceStorageModeMask)==MTLResourceStorageModeShared) {\n'
+                    '  NmbBuffer *fuxiHandle=nmb_buffer_new(gDevice,length,options,nullptr);\n'
+                    '  void *fuxiDst=fuxiHandle?nmb_buffer_contents(fuxiHandle):nullptr;\n'
+                    '  if(fuxiDst && nmb_buffer_length(fuxiHandle)>=length) {\n'
+                    '   memcpy(fuxiDst,bytes,length);\n'
+                    '   NBBuffer *buffer=[NBBuffer new];buffer.handle=fuxiHandle;buffer.options=options;return (id<MTLBuffer>)buffer;\n'
+                    '  }\n'
+                    '  if(fuxiHandle)nmb_buffer_release(fuxiHandle);\n'
+                    ' }\n'
+                    ' NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);\n'
+                )
+                if old_nbwb in updated:
+                    updated = updated.replace(old_nbwb, new_nbwb, 1)
+                else:
+                    raise SystemExit('fuxi gpu addon: NativeBridgeMetalFrontend newBufferWithBytes anchor not found')
                 if updated != text:
                     restores.append((frontend, text))
                     frontend.write_text(updated)

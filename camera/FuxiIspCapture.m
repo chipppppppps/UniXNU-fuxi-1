@@ -15,6 +15,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
+#include <objc/runtime.h>
 #include <os/lock.h>
 #include <os/log.h>
 #include <stdarg.h>
@@ -288,8 +289,21 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @(FUXI_PIXFMT_XF20),
         @(FUXI_PIXFMT_X422),
         @(FUXI_PIXFMT_L008),
+        @(FUXI_PIXFMT_L016),
         @(FUXI_PIXFMT_JSPP),
         @(FUXI_PIXFMT_BGRA),
+        @(FUXI_PIXFMT_HDEP),
+        @(FUXI_PIXFMT_FDEP),
+        @(FUXI_PIXFMT_HDIS),
+        @(FUXI_PIXFMT_FDIS),
+        @(FUXI_PIXFMT_BGG4),
+        @(FUXI_PIXFMT_RGG4),
+        @(FUXI_PIXFMT_GRB4),
+        @(FUXI_PIXFMT_GBR4),
+        @(FUXI_PIXFMT_BP10),
+        @(FUXI_PIXFMT_BP12),
+        @(FUXI_PIXFMT_BP14),
+        @(FUXI_PIXFMT_RGGB),
     ];
     NSDictionary *outCaps = @{
         @"NativeWidth": @(outW),
@@ -313,6 +327,7 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @"StabilizationSupported": @YES,
         @"GeometricDistortionCorrectionSupported": @YES,
         @"StyleEngineSupported": @YES,
+        @"CompressedStillImageCaptureSupported": @YES,
         @"FaceTrackingSupported": @YES,
         @"StreamingForegroundSegmentationSupported": @YES,
         @"VisionDataConfigurationSupported": @YES,
@@ -384,7 +399,17 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
             @"IntermediateTap": outCaps,
             @"StillImage": outCaps,
             @"StillImageIntermediateTap": outCaps,
+            @"StillImageRaw": outCaps,
+            @"Raw": outCaps,
+            @"ProResRaw": outCaps,
+            @"HueMap": outCaps,
             @"Depth": outCaps,
+            @"PointCloud": outCaps,
+            @"SynthRefFusMap": outCaps,
+            @"SensorInterfaceRaw": outCaps,
+            @"SashimiRaw": outCaps,
+            @"SushiRaw": outCaps,
+            @"FocusPixelData": outCaps,
             @"Metadata": metadataCaps,
         },
     }];
@@ -678,6 +703,8 @@ static CFStringRef fuxi_stream_copy_debug(FuxiBaseObjectRef obj) {
                                     obj, (st && st->isFront) ? "Front-WHITE" : "Back-BLACK");
 }
 
+static NSDictionary *fuxi_default_output_configs(void);
+
 static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key, CFAllocatorRef alloc, void *valueOut) {
     (void)alloc;
     if (!obj || !key || !valueOut) return kFuxiErrParam;
@@ -739,6 +766,10 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
             @"IntermediateTap": colorInfo,
             @"StillImage": colorInfo,
             @"StillImageIntermediateTap": colorInfo,
+            @"StillImageRaw": colorInfo,
+            @"Raw": colorInfo,
+            @"ProResRaw": colorInfo,
+            @"HueMap": colorInfo,
         });
     } else if ([k isEqualToString:@"StyleEngineConfigurations"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
@@ -757,7 +788,7 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
     } else if ([k isEqualToString:@"VideoOutputsEnabled"]) {
         val = st->outputsEnabled ? CFRetain(st->outputsEnabled) : CFBridgingRetain(@{});
     } else if ([k isEqualToString:@"VideoOutputConfigurations"]) {
-        val = st->outputConfigs ? CFRetain(st->outputConfigs) : CFBridgingRetain(@{});
+        val = st->outputConfigs ? CFRetain(st->outputConfigs) : CFBridgingRetain(fuxi_default_output_configs());
     } else if ([k isEqualToString:@"VideoOutputHandlers"]) {
         val = st->outputHandlers ? CFRetain(st->outputHandlers) : CFBridgingRetain(@{});
     } else if ([k isEqualToString:@"BufferPoolsByOutput"]) {
@@ -789,12 +820,80 @@ static void fuxi_cf_replace(CFTypeRef *slot, CFTypeRef value) {
     *slot = value ? CFRetain(value) : NULL;
 }
 
+static NSDictionary *fuxi_default_meta_cfg(uint32_t pixfmt, bool isLtm, bool isDataBuf) {
+    const uint32_t bpp = (pixfmt == FUXI_PIXFMT_BGRA) ? 4u : 1u;
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"Width": @256,
+        @"Height": @256,
+        @"PixelFormat": @(pixfmt),
+        @"BytesPerRow": @(256u * bpp),
+        @"BufferPoolCountForCaptureStream": @4,
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
+    }];
+    if (isLtm) {
+        d[@"PreLTMThumbnailEnabled"] = @NO;
+        d[@"PostLTMThumbnailEnabled"] = @YES;
+    }
+    if (isDataBuf) {
+        d[@"DataBufferSize"] = @65536;
+    }
+    return [d copy];
+}
+
+static NSDictionary *fuxi_default_output_configs(void) {
+    NSDictionary *alignOnly = @{
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
+    };
+    NSDictionary *maskCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_L008, false, false);
+    NSDictionary *kpCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_L008, false, true);
+    NSDictionary *thumbCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, false, false);
+    NSDictionary *ltmCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, true, false);
+    /* Pre-populated hardware output configurations matching Apple H16ISP.mediacapture:
+     * BWMultiStreamCameraSourceNode (0x1b0482494, 0x1b061061c, 0x1b06107a0, 0x1b0a0862c) queries
+     * copyProperty("VideoOutputConfigurations")["Metadata"][*Configuration] BEFORE setProperty. */
+    return @{
+        @"PrimaryScaler": alignOnly,
+        @"SecondaryScaler": alignOnly,
+        @"IntermediateTap": alignOnly,
+        @"StillImage": alignOnly,
+        @"StillImageIntermediateTap": alignOnly,
+        @"StillImageRaw": alignOnly,
+        @"Raw": alignOnly,
+        @"ProResRaw": alignOnly,
+        @"HueMap": alignOnly,
+        @"Depth": alignOnly,
+        @"PointCloud": alignOnly,
+        @"SynthRefFusMap": alignOnly,
+        @"SensorInterfaceRaw": alignOnly,
+        @"SashimiRaw": alignOnly,
+        @"SushiRaw": alignOnly,
+        @"FocusPixelData": alignOnly,
+        @"Metadata": @{
+            @"HumanFullBodiesMaskConfiguration": maskCfg,
+            @"HumanSkinsMaskConfiguration": maskCfg,
+            @"HumanHairMaskConfiguration": maskCfg,
+            @"SkyMaskConfiguration": maskCfg,
+            @"FocusSegmentationMaskConfiguration": maskCfg,
+            @"LightSourceMaskConfiguration": maskCfg,
+            @"KeypointDescriptorDataConfiguration": kpCfg,
+            @"WeightSegmentMapConfiguration": maskCfg,
+            @"LTMThumbnailConfiguration": ltmCfg,
+            @"PreLTMThumbnailConfiguration": thumbCfg,
+            @"PostColorProcessingThumbnailConfiguration": thumbCfg,
+            @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+            @"BufferPoolPlaneAlignmentRequirement": @4096,
+        },
+    };
+}
+
 static NSDictionary *fuxi_merge_output_configs(CFTypeRef existingRef, CFTypeRef incomingRef) {
     NSMutableDictionary *merged = nil;
     if (existingRef && [(__bridge id)existingRef isKindOfClass:NSDictionary.class]) {
         merged = [(__bridge NSDictionary *)existingRef mutableCopy];
     } else {
-        merged = [NSMutableDictionary dictionary];
+        merged = [fuxi_default_output_configs() mutableCopy];
     }
     if (!incomingRef || ![(__bridge id)incomingRef isKindOfClass:NSDictionary.class]) {
         return [merged copy];
@@ -819,6 +918,9 @@ static NSDictionary *fuxi_merge_output_configs(CFTypeRef existingRef, CFTypeRef 
                                                    ? [outDict[subKey] mutableCopy]
                                                    : [NSMutableDictionary dictionary];
                     [cfg addEntriesFromDictionary:(NSDictionary *)subVal];
+                    if (!cfg[@"BufferPoolCountForCaptureStream"]) {
+                        cfg[@"BufferPoolCountForCaptureStream"] = @4;
+                    }
                     if (!cfg[@"BufferPoolBytesPerRowAlignmentRequirement"]) {
                         cfg[@"BufferPoolBytesPerRowAlignmentRequirement"] = @64;
                     }
@@ -830,6 +932,9 @@ static NSDictionary *fuxi_merge_output_configs(CFTypeRef existingRef, CFTypeRef 
                     if (!cfg[@"PixelFormat"]) {
                         const BOOL isThumb = [subKey containsString:@"Thumbnail"];
                         cfg[@"PixelFormat"] = @(isThumb ? FUXI_PIXFMT_BGRA : FUXI_PIXFMT_L008);
+                    }
+                    if ([subKey isEqualToString:@"KeypointDescriptorDataConfiguration"] && !cfg[@"DataBufferSize"]) {
+                        cfg[@"DataBufferSize"] = @65536;
                     }
                     outDict[subKey] = [cfg copy];
                 } else {
@@ -888,7 +993,8 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
                      value ? [(__bridge id)value description].UTF8String : "(null)");
     } else if ([k isEqualToString:@"VideoOutputConfigurations"]) {
         if (!value) {
-            fuxi_cf_replace(&st->outputConfigs, NULL);
+            if (st->outputConfigs) CFRelease(st->outputConfigs);
+            st->outputConfigs = CFBridgingRetain(fuxi_default_output_configs());
         } else {
             NSDictionary *merged = fuxi_merge_output_configs(st->outputConfigs, value);
             if (st->outputConfigs) CFRelease(st->outputConfigs);
@@ -1052,6 +1158,7 @@ static OSStatus fuxi_create_stream(CFAllocatorRef allocator, bool isFront, FuxiB
     st->multiOutputEnabled = true;
     st->portType = CFRetain(isFront ? CFSTR("PortTypeFrontSuperWide") : CFSTR("PortTypeBack"));
     st->supportedProps = CFBridgingRetain(fuxi_stream_supported_properties());
+    st->outputConfigs = CFBridgingRetain(fuxi_default_output_configs());
 
     const FuxiStreamFormatSpec *table = isFront ? kFuxiFrontFormats : kFuxiBackFormats;
     const size_t count = isFront ? (sizeof(kFuxiFrontFormats) / sizeof(kFuxiFrontFormats[0]))
@@ -1260,6 +1367,76 @@ static const FuxiFigCaptureDeviceVTable kFuxiDeviceVTable = {
 };
 
 /* ============================================================================
+ * Smart Style (Photographic Styles) rendering is not supported on this mock ISP.
+ *
+ * V57 AVCaptureSession.plist advertises SmartStyleRenderingSupported=YES in
+ * MultiStream/AVCaptureDeviceFormats/Common, so Camera.app requests
+ * smartStyleRenderingEnabled. FigCaptureCameraSourcePipeline (CMCapture 0x1b048c2fc:
+ * cfg[0x14c]==1 && cfg[0x20]!=3 -> sub_1b048fe00) then builds BWSmartStyleLearningNode,
+ * whose -_initVMRefinerInference needs the OTA-only ANSTKit VMRefiner model and fails
+ * (preparationStatus=-31701 -> BWSmartStyleLearningNode.m:476 -12780 -> graph -12786),
+ * so the session never starts and Camera.app loops on runtime-error recovery until it
+ * aborts. Inside cameracaptured (the only process that loads this plugin) the server-side
+ * capture configuration objects answer smartStyle*Enabled = NO, which is the graph an
+ * iPhone without Photographic Styles builds.
+ * ============================================================================ */
+static BOOL fuxi_smart_style_off_getter(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static unsigned fuxi_hook_bool_property(Class cls, const char *getterName, const char *setterName) {
+    unsigned hooked = 0;
+    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
+    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter) {
+        const char *types = method_getTypeEncoding(getter);
+        if (types && (types[0] == 'B' || types[0] == 'c') && method_getNumberOfArguments(getter) == 2) {
+            method_setImplementation(getter, (IMP)fuxi_smart_style_off_getter);
+            hooked++;
+        }
+    }
+    Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
+    if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
+        method_getNumberOfArguments(setter) == 3) {
+        typedef void (*FuxiBoolSetter)(id, SEL, BOOL);
+        FuxiBoolSetter original = (FuxiBoolSetter)method_getImplementation(setter);
+        SEL setterSel = method_getName(setter);
+        IMP replacement = imp_implementationWithBlock(^(id obj, BOOL value) {
+            (void)value;
+            original(obj, setterSel, NO);
+        });
+        method_setImplementation(setter, replacement);
+        hooked++;
+    }
+    return hooked;
+}
+
+static void fuxi_disable_smart_style_rendering(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned classCount = 0, hooked = 0, touched = 0;
+        Class __unsafe_unretained *classes = objc_copyClassList(&classCount);
+        for (unsigned i = 0; classes && i < classCount; i++) {
+            const char *name = class_getName(classes[i]);
+            if (!name || !(strncmp(name, "FigCapture", 10) == 0 || strncmp(name, "BW", 2) == 0 ||
+                           strncmp(name, "CMCapture", 9) == 0)) {
+                continue;
+            }
+            unsigned n = fuxi_hook_bool_property(classes[i], "smartStyleRenderingEnabled",
+                                                 "setSmartStyleRenderingEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "smartStyleReversibilityEnabled",
+                                         "setSmartStyleReversibilityEnabled:");
+            if (n) {
+                hooked += n;
+                if (touched++ < 8) fuxi_cam_log("smart-style off: %s (%u methods)", name, n);
+            }
+        }
+        free(classes);
+        fuxi_cam_log("smart-style off: %u methods in %u classes (scanned %u)", hooked, touched, classCount);
+    });
+}
+
+/* ============================================================================
  * Public entry point called by CMCapture.framework via dlsym
  * ============================================================================ */
 __attribute__((visibility("default")))
@@ -1268,6 +1445,7 @@ OSStatus ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef option
     if (!deviceOut) return kFuxiErrParam;
     *deviceOut = NULL;
     if (!fuxi_resolve_symbols()) return kFuxiErrNotSupported;
+    fuxi_disable_smart_style_rendering();
 
     @autoreleasepool {
         FuxiBaseObjectRef dev = NULL;

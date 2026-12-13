@@ -403,7 +403,7 @@ static id fuxi_aa_serial_number(id self, SEL _cmd) {
     auto orig = (id (*)(id, SEL))gOrigAaSerial;
     id s = orig(self, _cmd);
     if ([s isKindOfClass:NSString.class] && [(NSString *)s length] > 0) return s;
-    return @"HPXHP9DMWR";
+    return @"LQPF2FPNR6";
 }
 
 static id fuxi_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, NSData *data, BOOL isPlist) {

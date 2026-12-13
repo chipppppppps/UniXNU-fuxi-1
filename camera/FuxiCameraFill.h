@@ -17,8 +17,21 @@ enum {
     FUXI_PIXFMT_XF20 = 0x78663230u, /* 'xf20' kCVPixelFormatType_420YpCbCr10BiPlanarFullRange */
     FUXI_PIXFMT_X422 = 0x78343232u, /* 'x422' kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange */
     FUXI_PIXFMT_L008 = 0x4c303038u, /* 'L008' kCVPixelFormatType_OneComponent8 */
+    FUXI_PIXFMT_L016 = 0x4c303136u, /* 'L016' kCVPixelFormatType_OneComponent16 */
     FUXI_PIXFMT_JSPP = 0x6a737070u, /* 'jspp' packed JPEG/still metadata format */
     FUXI_PIXFMT_BGRA = 0x42475241u, /* 'BGRA' kCVPixelFormatType_32BGRA */
+    FUXI_PIXFMT_HDEP = 0x68646570u, /* 'hdep' kCVPixelFormatType_DepthFloat16 */
+    FUXI_PIXFMT_FDEP = 0x66646570u, /* 'fdep' kCVPixelFormatType_DepthFloat32 */
+    FUXI_PIXFMT_HDIS = 0x68646973u, /* 'hdis' kCVPixelFormatType_DisparityFloat16 */
+    FUXI_PIXFMT_FDIS = 0x66646973u, /* 'fdis' kCVPixelFormatType_DisparityFloat32 */
+    FUXI_PIXFMT_BGG4 = 0x62676734u, /* 'bgg4' kCVPixelFormatType_14Bayer_BGGR */
+    FUXI_PIXFMT_RGG4 = 0x72676734u, /* 'rgg4' kCVPixelFormatType_14Bayer_RGGB */
+    FUXI_PIXFMT_GRB4 = 0x67726234u, /* 'grb4' kCVPixelFormatType_14Bayer_GRBG */
+    FUXI_PIXFMT_GBR4 = 0x67627234u, /* 'gbr4' kCVPixelFormatType_14Bayer_GBRG */
+    FUXI_PIXFMT_BP10 = 0x62703130u, /* 'bp10' 10-bit packed Bayer */
+    FUXI_PIXFMT_BP12 = 0x62703132u, /* 'bp12' 12-bit packed Bayer */
+    FUXI_PIXFMT_BP14 = 0x62703134u, /* 'bp14' 14-bit packed Bayer */
+    FUXI_PIXFMT_RGGB = 0x72676762u, /* 'rggb' Bayer RGGB */
 };
 
 static inline int fuxi_camera_is_10bit_biplanar(uint32_t pixfmt) {
