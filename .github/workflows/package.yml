@@ -100,25 +100,9 @@ jobs:
       - name: fuxi gpu zap firmware
         if: ${{ !inputs.root_image_only }}
         env:
-          ZAP_B64: ${{ secrets.FUXI_A740_ZAP_MBN_B64 }}
+          FUXI_A740_ZAP_MBN_B64: ${{ secrets.FUXI_A740_ZAP_MBN_B64 }}
         run: |
-          python3 - <<'PY'
-          import base64, hashlib, os
-          from pathlib import Path
-          raw_b64 = os.environ.get('ZAP_B64', '').strip()
-          if not raw_b64:
-              raise SystemExit('Set repository secret FUXI_A740_ZAP_MBN_B64 to the base64-encoded Xiaomi 13 a740_zap.mbn.')
-          blob = base64.b64decode(raw_b64)
-          expected_bytes = 12088
-          expected_sha = '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587'
-          actual_sha = hashlib.sha256(blob).hexdigest()
-          if len(blob) != expected_bytes or actual_sha != expected_sha:
-              raise SystemExit(f'FUXI_A740_ZAP_MBN_B64 mismatch: got {len(blob)} bytes sha256={actual_sha}, want {expected_bytes} bytes sha256={expected_sha}')
-          dest = Path(os.environ['RUNNER_TEMP']) / 'fuxi-gpu/a740_zap.mbn'
-          dest.parent.mkdir(parents=True, exist_ok=True)
-          dest.write_bytes(blob)
-          print(f'Verified fuxi a740_zap.mbn ({len(blob)} bytes, sha256={actual_sha[:16]}...)')
-          PY
+          python3 UniXNU-fuxi/scripts/fetch-a740-zap.py "$RUNNER_TEMP/fuxi-gpu/a740_zap.mbn"
       - name: fetch and trust bundle
         working-directory: UniXNU-fuxi
         run: |
