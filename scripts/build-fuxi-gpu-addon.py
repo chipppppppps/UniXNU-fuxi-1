@@ -5,6 +5,7 @@ Reuses UniXNU/scripts/build-boot-runtime.py's exact plugin build, addon packagin
 CDHash verification without requiring a decrypted OS DMG mount.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -1036,6 +1037,7 @@ def main():
     parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
     parser.add_argument('--appsync', action='store_true', help='Bundle UniXNU AppSync (UniXNUAppSync.dylib, libunixnu-ldid.dylib, patched installd/helper/SpringBoard)')
     parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ optional Absinthe relay config / fuxi-fpengine)')
+    parser.add_argument('--video', action='store_true', help='Bundle QcomIris VPU firmware (vpu30_4v.mbn, fetched from the official Xiaomi OTA) under firmware/qcom/sm8550/fuxi/')
     parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] for libFuxiAppleID.dylib')
     parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine binary')
     parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
@@ -1305,6 +1307,7 @@ def main():
     appsync_report = None
     appleid_report = None
     camera_report = None
+    video_report = None
     system_bundles = ()
     system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
@@ -1371,6 +1374,32 @@ def main():
                     check=True,
                 )
                 candidate_addon = camera_addon
+        if args.video:
+            # QcomIris VPU firmware: VideoProbe.cpp opens /private/var/ngpu/firmware/qcom/sm8550/fuxi/vpu30_4v.mbn
+            # (Data addon root is /private/var/ngpu). The fuxi-signed image is fetched from the official Xiaomi
+            # OTA odm partition at build time (hash-pinned); it is never committed to this repository.
+            video_dir = work / 'video'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/fetch-vpu-firmware.py'),
+                 '--output', str(video_dir / 'vpu30_4v.mbn')],
+                cwd=device,
+                check=True,
+            )
+            video_addon = work / 'gpuaddon-video.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(video_addon),
+                 'firmware/qcom/sm8550/fuxi', str(video_dir)],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = video_addon
+            video_fw = video_dir / 'vpu30_4v.mbn'
+            video_report = {
+                'firmware': 'firmware/qcom/sm8550/fuxi/vpu30_4v.mbn',
+                'bytes': video_fw.stat().st_size,
+                'sha256': hashlib.sha256(video_fw.read_bytes()).hexdigest(),
+            }
         if args.bluetooth:
             bt_dir = work / 'bluetooth'
             subprocess.run(
@@ -1548,6 +1577,8 @@ def main():
         report['appleid'] = appleid_report
     if camera_report is not None:
         report['camera_hal'] = camera_report
+    if video_report is not None:
+        report['video_firmware'] = video_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'PASS: fuxi GPU+WiFi+Audio+BT+AppSync addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
