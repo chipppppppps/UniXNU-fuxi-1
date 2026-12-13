@@ -137,6 +137,12 @@ def extract_from_ota(fz, work):
 
 
 def fsck_erofs(work):
+    # The Debian deb fallback is Linux-only; on macOS CI brew provides
+    # erofs-utils (see package.yml tools step). Never exec a Linux binary
+    # on Darwin (Exec format error).
+    import platform
+    if platform.system() == "Darwin" and not shutil.which("fsck.erofs"):
+        raise SystemExit("fsck.erofs not found; install erofs-utils (brew install erofs-utils)")
     found = shutil.which("fsck.erofs")
     if found:
         return found
