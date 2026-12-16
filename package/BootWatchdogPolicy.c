@@ -24,7 +24,7 @@ static const char lite_jobs[] =
  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
- "com.apple.coresymbolicationd,com.apple.aonsensed,"
+ "com.apple.coresymbolicationd,com.apple.fairplayd.H2,com.apple.aonsensed,"
  "com.apple.filesystems.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,"
  "com.apple.lskdd,com.apple.airplayd";
 

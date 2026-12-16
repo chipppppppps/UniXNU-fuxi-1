@@ -37,8 +37,13 @@ typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
-    "cameracaptured", "Camera", "Files", "Weather", "backboardd",
+    "cameracaptured", "Camera", "Photos", "MobileSlideShow", "assetsd", "Files", "Weather", "weatherd", "backboardd", "SpringBoard",
+    "AppStore", "appstored", "itunesstored", "jetpackassetd",
+    "Music", "amsengagementd", "storekitd", "itunescloudd",
+    "Journal", "Podcasts", "MobileStore", "Freeform", "Translate",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
+    "akd", "Preferences", "accountsd", "appleaccountd",
+    "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fuxi-sapd", "installd", "fairplayd.H2",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -117,6 +122,9 @@ static bool noisy(const char *text)
         "Sampling value:", "Flush manager", "personaAttributesForPersonaType",
         "Current reporterIDs", "Destroying reporter", "Stopping reporter",
         "Sending message. { reporterID=",
+        "discoveryManager_updateDiscoveryModeForType", "figXPCConnection_validateReplyType",
+        "com.apple.coremedia.endpointmanager.xpc", "exceeded 60 renewals per 60.0 minutes",
+        "CILoadBinaryArchive Failed loading", "loadArchiveWithURL:",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;
@@ -135,6 +143,12 @@ static bool urgent(const char *text)
         "fuxi-camera-hal", "ISPCapture", "ISP.mediacapture", "BWFigCapture", "FigCapture",
         "[fuxi-metal-refuse]", "native-metal:", "protection",
         "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
+        "FuxiAppleID", "FuxiStore", "FuxiMescal", "FuxiInstalld", "FuxiAutoLock", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
+        "AKAnisette", "AIASSession", "WireReq", "fuxi-anisetted", "fuxi-sapd", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
+        "AKAuthentication", "authkit", "fairplay",
+        "PencilKit", "InstalledApps", "SettingsHost", "AppSystemSettings",
+        "AMSBag", "AMSError", "Journaling", "Moments", "Freeform", "Podcasts", "MobileStore", "Translate",
+        "AppStore", "appstored", "itunesstored", "jetpackassetd", "Music", "amsengagementd", "storekitd", "itunescloudd", "Weather", "weatherd", "kbsync", "Keybag", "Mescal", "FairPlay",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
@@ -188,7 +202,9 @@ int main(void)
             char *text = formatted((uint8_t *)entry + offset);
             if (!text) return true;
             ++kept;
-            if (!noisy(text) && urgent(text)) {
+            const bool isSb = !strcmp(name, "SpringBoard");
+            const bool sbAllowed = !isSb || strstr(text, "FuxiAutoLock") || strstr(text, "IdleTimer") || strstr(text, "AutoLock");
+            if (sbAllowed && !noisy(text) && urgent(text)) {
                 const double t = now();
                 const double at = t - started;
                 if (t - windowStart >= 1.0) {
@@ -198,7 +214,11 @@ int main(void)
                 if (windowLines < 60u) {
                     ++windowLines;
                     ++printed;
-                    printf("FXLOG %9.3f %s[%d] %.240s\n", at, name, entry->pid, text);
+                    if (strstr(text, "AWRemoteClient") || strstr(text, "FuxiAutoLock")) {
+                        printf("FXLOG %9.3f %s[%d] %.640s\n", at, name, entry->pid, text);
+                    } else {
+                        printf("FXLOG %9.3f %s[%d] %.420s\n", at, name, entry->pid, text);
+                    }
                 } else ++dropped;
             }
             free(text);

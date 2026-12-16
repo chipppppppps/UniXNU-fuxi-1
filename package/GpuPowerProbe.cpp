@@ -1903,10 +1903,10 @@ static volatile uint32_t gGpuDcvsWakeSeq;
 static volatile uint32_t gGpuDcvsWantInputWake;
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
-    unsigned floor = bootArg("gpu-dcvs-min", 3);
+    unsigned floor = bootArg("gpu-dcvs-min", 1);
     if (floor < 1) floor = 1;
     if (floor > kGpuTop) floor = kGpuTop;
-    unsigned activeMin = bootArg("gpu-dcvs-active-min", 3);
+    unsigned activeMin = bootArg("gpu-dcvs-active-min", 2);
     if (activeMin < 1) activeMin = 1;
     if (activeMin > kGpuTop) activeMin = kGpuTop;
     const bool displayTop = bootArg("gpu-dcvs-display-top", 0) != 0;
@@ -1934,7 +1934,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 600) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 250) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(150000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false, idlePoll = false;
@@ -1995,7 +1995,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint64_t dispWait = __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED);
         uint64_t dispAgeNs = UINT64_MAX;
         if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
-        const bool lightActive = dispOn && (sumBusy * 100 >= sumNs * 3);
+        const bool lightActive = dispOn && (sumBusy * 100 >= sumNs * 5);
         const bool displayBound = displayTop && lightActive && dispAgeNs <= 250000000ull;
         const unsigned activeFloor = floor > activeMin ? floor : activeMin;
         uint64_t quiet = 0;
