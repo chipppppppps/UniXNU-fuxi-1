@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2467b24..a7f393b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2044,6 +2044,54 @@ grade:
+@@ -2044,6 +2044,75 @@ grade:
  	}
  #endif
  
@@ -31,9 +31,11 @@ index 2467b24..a7f393b 100644
 +						"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
 +						"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
 +						"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
++						"/System/Library/PrivateFrameworks/JetPack.framework/Support/jetpackassetd",
 +						"/Applications/Preferences.app/Preferences",
 +						"/System/Applications/Preferences.app/Preferences",
 +						"/Applications/AppStore.app/AppStore",
++						"/System/Applications/AppStore.app/AppStore",
 +					};
 +					for (size_t i = 0; i < sizeof(fuxi_appleid_targets) / sizeof(fuxi_appleid_targets[0]); ++i) {
 +						if (strcmp(fpath, fuxi_appleid_targets[i]) == 0) {
@@ -41,13 +43,32 @@ index 2467b24..a7f393b 100644
 +							break;
 +						}
 +					}
-+					if (imgp->ip_fuxi_compat == NULL &&
-+					    (strncmp(fpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
-+					     strncmp(fpath, "/var/containers/Bundle/Application/", 35) == 0)) {
++					if (imgp->ip_fuxi_compat == NULL) {
++						static const char *const fuxi_compat_suffixes[] = {
++							"/AppStore.app/AppStore",
++							"/Preferences.app/Preferences",
++							"/MobileStore.app/MobileStore",
++							"/MobileStore",
++							"/Podcasts.app/Podcasts",
++							"/Music.app/Music",
++							"/jetpackassetd",
++							"/amsengagementd",
++							"/storekitd",
++							"/itunescloudd",
++							"/Weather.app/Weather",
++							"/weatherd",
++							"/WeatherWidget",
++							"/Stocks.app/Stocks",
++							"/StocksWidget",
++							"/installd",
++						};
 +						size_t nlen = strlen(fpath);
-+						if ((nlen > 22 && strcmp(fpath + nlen - 22, "/AppStore.app/AppStore") == 0) ||
-+						    (nlen > 28 && strcmp(fpath + nlen - 28, "/Preferences.app/Preferences") == 0)) {
-+							imgp->ip_fuxi_compat = "/usr/lib/libFuxiAppleID.dylib";
++						for (size_t i = 0; i < sizeof(fuxi_compat_suffixes) / sizeof(fuxi_compat_suffixes[0]); ++i) {
++							size_t slen = strlen(fuxi_compat_suffixes[i]);
++							if (nlen >= slen && strcmp(fpath + nlen - slen, fuxi_compat_suffixes[i]) == 0) {
++								imgp->ip_fuxi_compat = "/usr/lib/libFuxiAppleID.dylib";
++								break;
++							}
 +						}
 +					}
 +				}
@@ -59,7 +80,7 @@ index 2467b24..a7f393b 100644
  	/* Copy in arguments/environment from the old process */
  	error = exec_extract_strings(imgp);
  	if (error) {
-@@ -6897,6 +6945,50 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +6964,50 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -110,7 +131,7 @@ index 2467b24..a7f393b 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -8791,6 +8883,20 @@ done:
+@@ -8791,6 +8902,20 @@ done:
  		}
  	}
  

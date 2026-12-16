@@ -1,13 +1,15 @@
-Mount /System/Library/MediaCapture/ISP.mediacapture via read-only bindfs union before launchd starts.
+Mount /System/Library/MediaCapture/ISP.mediacapture and sanitized V57 CMCapture plists via read-only bindfs union before launchd starts.
 
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8606,12 +8606,47 @@
+@@ -8606,12 +8606,58 @@
  volatile int native_appsync_lib_status = -1;
  volatile int native_appsync_sb_stage = -1;
  volatile int native_appsync_sb_status = -1;
 +volatile int native_camera_hal_stage = -1;
 +volatile int native_camera_hal_status = -1;
++volatile int native_camera_v57_stage = -1;
++volatile int native_camera_v57_status = -1;
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  {
@@ -47,6 +49,15 @@ Mount /System/Library/MediaCapture/ISP.mediacapture via read-only bindfs union b
 +			}
 +			printf("camera: hal mount stage %d status %d (mc_dir=%d)\n",
 +			    native_camera_hal_stage, native_camera_hal_status, mc_exists);
++			static const char cam_v57_source[] = "/private/var/ngpu/camera-v57",
++			    cam_v57_point[] = "/System/Library/PrivateFrameworks/CMCapture.framework/V57";
++			native_gpu_addon_mount(p, scratch, 0x400, cam_v57_source, sizeof(cam_v57_source),
++			    cam_v57_point, sizeof(cam_v57_point),
++			    "/System/Library/PrivateFrameworks/CMCapture.framework/V57/CameraSetup.plist",
++			    "/System/Library/PrivateFrameworks/CMCapture.framework/V57/AVCaptureSession.plist",
++			    &native_camera_v57_stage, &native_camera_v57_status);
++			printf("camera: v57 plist mount stage %d status %d\n",
++			    native_camera_v57_stage, native_camera_v57_status);
 +		}
 +	}
  	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
