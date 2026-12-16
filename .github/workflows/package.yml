@@ -30,7 +30,7 @@ on:
         type: string
         default: ""
       fp_engines_url:
-        description: "Apple Music arm64-v8a split APK with libCoreADI.so & libstoreapi.so for Apple ID (pinned default, clear to disable)"
+        description: "Apple Music arm64-v8a split APK with libCoreADI.so/libCoreFP.so & libstoreapi.so for Apple ID (pinned default, clear to disable)"
         type: string
         default: "https://dl.androidpot.net/apk/com.apple.android.music/1626/bab1bce1/files/com.apple.android.music-1626-config.arm64_v8a.apk"
 
@@ -119,7 +119,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
-          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU-fuxi/patches/metal2vulkan-*.patch') }}
       - name: pin ath12k freebsd sources
         # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
         # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
@@ -165,8 +165,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
-          key: fuxi-os-assets-${{ inputs.os }}-v2
-      - name: check CoreADI fp-engines config
+          key: fuxi-os-assets-${{ inputs.os }}-v3
+      - name: restore redwood anisette arm64e cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/redwood-anisette
+          key: fuxi-redwood-anisette-arm64e-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-redwood-anisetted.py', 'UniXNU-fuxi/patches/apple-auth-store-v1-md.patch') }}
+      - name: build fuxi-anisetted (Redwood pure C++20 apple-auth + MbedTLS)
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 scripts/build-fuxi-redwood-anisetted.py \
+            --cache-dir .cache/redwood-anisette \
+            --output "$RUNNER_TEMP/fuxi-anisetted"
+      - name: check FairPlay SAP fp-engines config
         id: fp-engines-check
         if: ${{ !inputs.root_image_only }}
         env:
@@ -182,8 +195,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: UniXNU-fuxi/.cache/unicorn-ios
-          key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-fpengine.py') }}
-      - name: build fuxi-fpengine and stage CoreADI libraries
+          key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-sapd.py') }}
+      - name: build fuxi-sapd and stage FairPlay SAP libraries
         if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
         working-directory: UniXNU-fuxi
         env:
@@ -200,9 +213,9 @@ jobs:
           fi
           python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
           rm -f "$archive"
-          python3 scripts/build-fuxi-fpengine.py \
+          python3 scripts/build-fuxi-sapd.py \
             --cache-dir .cache/unicorn-ios \
-            --output "$RUNNER_TEMP/fuxi-fpengine"
+            --output "$RUNNER_TEMP/fuxi-sapd"
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -214,8 +227,11 @@ jobs:
           if [ -n "${{ inputs.absinthe_relay }}" ]; then
             extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
           fi
-          if [ -f "$RUNNER_TEMP/fuxi-fpengine" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
-            extra+=(--fpengine-bin "$RUNNER_TEMP/fuxi-fpengine" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
+          if [ -f "$RUNNER_TEMP/fuxi-anisetted" ]; then
+            extra+=(--anisetted-bin "$RUNNER_TEMP/fuxi-anisetted")
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-sapd" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
+            extra+=(--sapd-bin "$RUNNER_TEMP/fuxi-sapd" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
           fi
           assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \
@@ -236,6 +252,7 @@ jobs:
             --os-bluetoothd "$assets/bluetoothd" \
             --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
             --os-appsync-root "$assets/appsync" \
+            --os-camera-v57 "$assets/cmcapture-v57" \
             "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output
