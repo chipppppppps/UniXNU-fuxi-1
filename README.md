@@ -13,7 +13,7 @@
 - ✅ **触摸、物理按键与线性马达震动**：ST FTM5 10 指多点触摸与边缘手势（`QcomGeniSpi` + `FuxiFtsTouch` + `ShengHidInput`）、原生内核 `IOHIDEventService` 电源/音量键（`FuxiButtonProbe` + `FuxiHidButtons`）、PM8550B `HAP525_HV` LRA 线性马达与 `AHSFirmwareReadyNotifier`（系统触感反馈、桌面长按、铃声同步震动、主动刹车）。
 - ✅ **音频扬声器与麦克风录音**：ADSP PIL 认证启动（GLINK / QRTR / GPR / AudioReach / `audiopd`）+ 双 CS35L41 立体声扬声器 + WCD9385 底部主麦 `AMIC1`（`BOB1` 3.3 V + `MICBIAS1` 2.75 V + `ADC1` + SoundWire Master DP2 CH1/Lane2）+ V57AP 原生 `AID8023` VirtualAudio 路由与 `ShengAudio.driver` CoreAudio HAL 插件（控制中心/按键调音量、铃声/浏览器媒体播放、语音备忘录录音回放均已实机验证）。
 - ✅ **无线、电池与原生 USB**：WCN7850 Wi-Fi（PCIe0 / MHI / `Ath12kWifi`）、QCA 蓝牙（`QcaBluetooth`）、ADSP PMIC GLINK 单电芯电池遥测（`ShengBattery` `IOPMPowerSource`）、**原生 Apple USB Device 模式**（`QcomDwc3` + `AppleUSBXDCI` + `AppleUSBDeviceMux`，默认 `usb=1`，支持爱思助手/Finder 配对与 `syslog_relay`；CI 可勾选 `usb_debug=true` 切换回 `QcomXnuUsbDebug` COM3 串口调试）。
-- ✅ **应用生态与账号兼容**：AppSync 运行时签名放行（`appsync=1`）+ Apple ID / iCloud 兼容层（`FuxiAppleID` + Unicorn `fuxi-fpengine` + 可选 Absinthe 中继 `fuxi-absinthe-relay`）。
+- ✅ **应用生态与账号兼容**：AppSync 运行时签名放行（`appsync=1`）+ Apple ID / iCloud 兼容层（`FuxiAppleID` + Redwood 纯 C++20 `fuxi-anisetted` + 可选 Absinthe 中继 `fuxi-absinthe-relay`）。
 
 ## 🚧 下一步计划（Next Steps）
 

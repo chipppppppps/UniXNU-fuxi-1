@@ -161,7 +161,7 @@ kernel_args = [
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "armcpu-edge=1",
-  "edge-prime-cpu=7",
+  # edge-prime-cpu=7 dropped: matches TUNABLE default in fuxi-edge-prime-cpu.patch, keeping usb_debug cmdline < 1000 B
   "jetsam-min-mb=128",
   "native-source-storage=1",
   "native-ufs-root=1",
@@ -210,6 +210,7 @@ kernel_args = [
   "cpufreq-boost=1",
   "bluetooth=1",
   "appsync=1",
+  "thid_should_crash=0",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
