@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Extract and verify Apple Music arm64-v8a CoreADI ELF libraries (libCoreADI.so, libstoreapi.so, optional libCoreFP.so).
+"""Extract and verify Apple Music arm64-v8a FairPlay SAP ELF libraries (libCoreFP.so, libstoreapi.so).
 
 Accepts a .zip, .apk, nested .apks/.xapk, or .tar/.tar.gz/.tgz archive (or a directory).
+Only stages libCoreFP.so and libstoreapi.so needed by on-device fuxi-sapd.
 """
 import argparse
 import io
@@ -11,9 +12,8 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-REQUIRED = ('libCoreADI.so', 'libstoreapi.so')
-OPTIONAL = ('libCoreFP.so',)
-WANTED = set(REQUIRED) | set(OPTIONAL)
+REQUIRED = ('libCoreFP.so', 'libstoreapi.so')
+WANTED = set(REQUIRED)
 
 
 def verify_aarch64_elf(name: str, data: bytes) -> None:
@@ -94,9 +94,7 @@ def main():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
-    for name in (*REQUIRED, *OPTIONAL):
-        if name not in found:
-            continue
+    for name in REQUIRED:
         blob = found[name]
         verify_aarch64_elf(name, blob)
         (out / name).write_bytes(blob)

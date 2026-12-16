@@ -21,7 +21,7 @@ def adapt_fuxi_plugin(source):
     dlfcn_inc = '#include <dlfcn.h>'
     if source.count(dlfcn_inc) != 1:
         raise SystemExit('Cannot locate <dlfcn.h> include in NativeAdrenoMetalPlugin.mm')
-    source = source.replace(dlfcn_inc, dlfcn_inc + '\n#include <mach-o/loader.h>', 1)
+    source = source.replace(dlfcn_inc, dlfcn_inc + '\n#include <execinfo.h>\n#include <mach-o/loader.h>\n#include <os/log.h>', 1)
 
     # Dynamic V57AP (iOS 27) fb-bgra=1 helper: locate IOMFBDisplay::framebuffer_pixel_format's
     # CADeviceIsVirtualized branch inside QuartzCore's __TEXT,__text without hardcoding J820AP
@@ -158,6 +158,20 @@ def adapt_fuxi_plugin(source):
     if source.count(entry) != 1:
         raise SystemExit('Cannot locate the AdrenoMetal render-server initialization')
     source = source.replace(entry, service_selection + '\n' + entry, 1)
+
+    # Disable in-process background shader priming inside backboardd by default (opt-in via gpu-prime=1):
+    # on iOS 27 (V57AP), native-metal-prime compiles giant unused OS .metallib shaders inside backboardd
+    # until Mesa Turnip ir3_spill exhausts backboardd's allocator (~15 min uptime) and dereferences NULL
+    # (SIGSEGV at libvulkan_freedreno+0x24f9cc/d4 -> backboardd respawn -> lockscreen respring).
+    # On-demand shader compilation and persistent disk caching remain active.
+    prime_guard = '        if (!bootArgSet("gpu-prime=0")) pthread_create(&primer, &attributes, [](void *) -> void * {'
+    if source.count(prime_guard) != 1:
+        raise SystemExit('Cannot locate native-metal-prime guard in NativeAdrenoMetalPlugin.mm')
+    source = source.replace(
+        prime_guard,
+        '        if (bootArgSet("gpu-prime=1")) pthread_create(&primer, &attributes, [](void *) -> void * {',
+        1,
+    )
 
     # Capture the error from the actual attempt. A skipped directory or an
     # Objective-C exception does not set the bridge's thread-local error.
@@ -639,10 +653,23 @@ static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
         }
         if (factor >= 0.0) {
             const BOOL on = factor > 0.001;
+            const BOOL wasOn = fuxiDisplayOn;
             fuxiDisplayOn = on;
-            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
-            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
-            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+            if (on) {
+                uint32_t dimScaled = factor >= 0.999 ? 65535u : (uint32_t)(factor * 65535.0 + 0.5);
+                if (!wasOn) {
+                    ++fuxiBlOns;
+                    fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+                    fuxiSendBacklightU32(@"fuxi-display-power", 1u);
+                }
+                if (dimScaled < 65535u || wasOn) {
+                    fuxiSendBacklightU32(@"fuxi-dim-factor", dimScaled);
+                }
+            } else {
+                ++fuxiBlOffs;
+                fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+                fuxiSendBacklightU32(@"fuxi-display-power", 0u);
+            }
         }
     } else if ([key isEqualToString:@"DisplayMode"] || [key isEqualToString:@"DisplayPower"] || [key isEqualToString:@"DisplayState"]) {
         if ([propObj isKindOfClass:[NSNumber class]]) {
@@ -923,10 +950,86 @@ static void fuxiHookDisplayCornerRadius(void) {
         fuxiCapDisplayCornerRadius("UIWindowScene", "displayCornerRadius");
     }
 }
+// One-time migration on persistent Data partitions created by older Data seeds: remove the bring-up
+// SBDisableAutoDim / SBDontDimOrLockOnAC / SBDisableIdleSleep keys once so native iOS Auto-Lock works
+// out of the box without ever overwriting the user's subsequent Settings -> Display -> Auto-Lock choice.
+static void fuxiMigrateAutoLockPrefs(void) {
+    CFStringRef domain = CFSTR("com.apple.springboard");
+    CFPropertyListRef done = CFPreferencesCopyAppValue(CFSTR("FuxiAutoLockMigrated"), domain);
+    if (!done) {
+        CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
+        CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
+        CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
+        CFPreferencesSetAppValue(CFSTR("FuxiAutoLockMigrated"), kCFBooleanTrue, domain);
+        CFPreferencesAppSynchronize(domain);
+    } else {
+        CFRelease(done);
+    }
+    CFPropertyListRef vDim = CFPreferencesCopyAppValue(CFSTR("SBDisableAutoDim"), domain);
+    CFPropertyListRef vAc = CFPreferencesCopyAppValue(CFSTR("SBDontDimOrLockOnAC"), domain);
+    CFPropertyListRef vSlp = CFPreferencesCopyAppValue(CFSTR("SBDisableIdleSleep"), domain);
+    os_log_t log = os_log_create("org.unixnu.fuxi.autolock", "sb");
+    os_log_error(log, "FuxiAutoLock: SB prefs dim=%{public}@ ac=%{public}@ sleep=%{public}@",
+                 (__bridge id)vDim ?: @"(nil)", (__bridge id)vAc ?: @"(nil)", (__bridge id)vSlp ?: @"(nil)");
+    if (vDim) CFRelease(vDim);
+    if (vAc) CFRelease(vAc);
+    if (vSlp) CFRelease(vSlp);
+}
+static void fuxiHookIdleTimerDiag(void) {
+    static BOOL hooked = NO;
+    if (hooked) return;
+    Class cls = objc_getClass("AWAttentionAwarenessClient");
+    if (!cls) return;
+    SEL sel = sel_registerName("setConfiguration:shouldReset:error:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 5) return;
+    hooked = YES;
+    static os_log_t sIdleLog = NULL;
+    if (!sIdleLog) sIdleLog = os_log_create("org.unixnu.fuxi.autolock", "sb");
+    __block BOOL (*orig)(id, SEL, id, BOOL, NSError **) = (BOOL (*)(id, SEL, id, BOOL, NSError **))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, id cfg, BOOL shouldReset, NSError **err) {
+        static uint32_t sLogged = 0;
+        if (cfg && [cfg respondsToSelector:@selector(identifier)]) {
+            id ident = ((id (*)(id, SEL))objc_msgSend)(cfg, @selector(identifier));
+            if ([ident isKindOfClass:[NSString class]] &&
+                [(NSString *)ident containsString:@"GlobalBacklightIdleTimer"]) {
+                uint32_t idx = __atomic_fetch_add(&sLogged, 1u, __ATOMIC_RELAXED);
+                if (idx < 8u) {
+                    SEL toSel = sel_registerName("attentionLostTimeouts");
+                    SEL mkSel = sel_registerName("eventMask");
+                    id timeouts = [cfg respondsToSelector:toSel]
+                        ? ((id (*)(id, SEL))objc_msgSend)(cfg, toSel) : nil;
+                    unsigned long long mask = [cfg respondsToSelector:mkSel]
+                        ? ((unsigned long long (*)(id, SEL))objc_msgSend)(cfg, mkSel) : 0ull;
+                    void *bt[8] = {};
+                    int nbt = backtrace(bt, 8);
+                    NSMutableString *frames = [NSMutableString string];
+                    for (int i = 1; i < nbt && i < 6; ++i) {
+                        Dl_info dli = {};
+                        if (dladdr(bt[i], &dli) && dli.dli_sname) {
+                            [frames appendFormat:@"%s%s", i > 1 ? " <- " : "", dli.dli_sname];
+                        } else {
+                            [frames appendFormat:@"%s%p", i > 1 ? " <- " : "", bt[i]];
+                        }
+                    }
+                    os_log_error(sIdleLog, "FuxiAutoLock: #%u reset=%d mask=0x%llx timeouts=%{public}@ bt=%{public}@",
+                                 idx, shouldReset ? 1 : 0, mask, [timeouts description] ?: @"(nil)", frames);
+                }
+            }
+        }
+        return orig(self, sel, cfg, shouldReset, err);
+    }));
+}
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     fuxiHookMetalLayer();
     fuxiHookImageIOHdr();
     fuxiHookDisplayCornerRadius();
+    if (!strcmp(getprogname(), "SpringBoard")) {
+        fuxiMigrateAutoLockPrefs();
+        fuxiHookIdleTimerDiag();
+        for (int i = 1; i <= 10; ++i)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookIdleTimerDiag(); });
+    }
     if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
         for (int i = 1; i <= 20; ++i)
@@ -961,12 +1064,13 @@ APPSYNC_REQUIRED_FILES = (
 )
 
 
-def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, appsync_dest, keep_dmg, mod, work):
+def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, appsync_dest, camera_v57_dest, keep_dmg, mod, work):
     need_launchd = launchd_dest is not None and not launchd_dest.is_file()
     need_bt = bluetoothd_dest is not None and not bluetoothd_dest.is_file()
     need_bt_audio = bt_audio_dest is not None and not (bt_audio_dest / 'Info.plist').is_file()
     need_appsync = appsync_dest is not None and any(not (appsync_dest / rel).is_file() for rel in APPSYNC_REQUIRED_FILES)
-    if not (need_launchd or need_bt or need_bt_audio or need_appsync):
+    need_camera_v57 = camera_v57_dest is not None and not ((camera_v57_dest / 'CameraSetup.plist').is_file() and (camera_v57_dest / 'AVCaptureSession.plist').is_file())
+    if not (need_launchd or need_bt or need_bt_audio or need_appsync or need_camera_v57):
         return
     sys.path.insert(0, str(unixnu / 'scripts'))
     from unixnu.cli import parser as cli_parser
@@ -1019,6 +1123,16 @@ def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, 
                             raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(src, dst)
+            if need_camera_v57:
+                src = mount / 'System/Library/PrivateFrameworks/CMCapture.framework/V57'
+                if not src.is_dir():
+                    raise SystemExit(f'Missing System/Library/PrivateFrameworks/CMCapture.framework/V57 in {mount}')
+                if camera_v57_dest.exists():
+                    shutil.rmtree(camera_v57_dest)
+                camera_v57_dest.mkdir(parents=True, exist_ok=True)
+                for p in sorted(src.iterdir()):
+                    if p.is_file() and p.suffix == '.plist':
+                        shutil.copy2(p, camera_v57_dest / p.name)
     finally:
         if not keep_dmg and os_dmg.is_file():
             os_dmg.unlink()
@@ -1036,16 +1150,18 @@ def main():
     parser.add_argument('--camera', action='store_true', help='Bundle signed ISP.mediacapture under camera/MediaCapture/')
     parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
     parser.add_argument('--appsync', action='store_true', help='Bundle UniXNU AppSync (UniXNUAppSync.dylib, libunixnu-ldid.dylib, patched installd/helper/SpringBoard)')
-    parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ optional Absinthe relay config / fuxi-fpengine)')
+    parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ Redwood fuxi-anisetted / optional Absinthe relay config)')
+    parser.add_argument('--absinthe-relay', default='', help='Optional Mac/PC Absinthe relay host[:port] for libFuxiAppleID.dylib')
+    parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted binary (Redwood pure C++20 apple-auth)')
     parser.add_argument('--video', action='store_true', help='Bundle QcomIris VPU firmware (vpu30_4v.mbn, fetched from the official Xiaomi OTA) under firmware/qcom/sm8550/fuxi/')
-    parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] for libFuxiAppleID.dylib')
-    parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine binary')
-    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
+    parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-sapd binary (on-device FairPlay SAP Mescal signer)')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreFP.so / libstoreapi.so')
     parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
     parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
     parser.add_argument('--os-bt-audio-plugin', type=Path, default=None, help='Cached original BTAudioHALPlugin.driver directory path')
     parser.add_argument('--os-appsync-root', type=Path, default=None, help='Cached original OS assets root for AppSync (installd, helper, SpringBoard)')
+    parser.add_argument('--os-camera-v57', type=Path, default=None, help='Cached original CMCapture.framework/V57 plists directory')
     parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting OS assets')
     args = parser.parse_args()
 
@@ -1075,9 +1191,26 @@ def main():
     #    configure CA_DISPLAY_EDR_HEADROOM / CA_FP16_MIN_HEADROOM / CA_ALLOW_EDR_MIRRORING safely.
     frontend = unixnu / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm'
     plugin_mm = unixnu / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
+    bridge_script = unixnu / 'scripts/build-adreno-metal-bridge.py'
+    m2v_align_patch = device / 'patches/metal2vulkan-4b-buffer-alignment.patch'
     restores = []
+    m2v_patched = False
     try:
         if args.target in ('ios', 'ios27'):
+            if not m2v_align_patch.is_file():
+                raise SystemExit(f'fuxi gpu addon: missing patch {m2v_align_patch}')
+            if bridge_script.is_file():
+                btext = bridge_script.read_text()
+                b_old = "    '0096-consumer-worker-start.patch',\n]]"
+                b_new = (
+                    "    '0096-consumer-worker-start.patch',\n"
+                    f"]] + [Path({str(m2v_align_patch)!r})]"
+                )
+                if b_old not in btext:
+                    raise SystemExit('fuxi gpu addon: build-adreno-metal-bridge.py PATCHES anchor not found')
+                restores.append((bridge_script, btext))
+                bridge_script.write_text(btext.replace(b_old, b_new, 1))
+                m2v_patched = True
             if frontend.is_file():
                 text = frontend.read_text()
                 updated = text
@@ -1133,11 +1266,25 @@ def main():
                 if old_fn_end in updated:
                     updated = updated.replace(old_fn_end, new_fn_end, 1)
                 # Map Apple-proprietary XR10 extended-range pixel formats (BGRA10_XR=552..BGR10_XR_sRGB=555)
-                # to MTLPixelFormatRGBA16Float (115) for non-compositor apps (e.g. Weather) on standalone
-                # textures and render pipelines to match the downgraded CAMetalLayer drawable format.
-                # Do NOT remap inside textureDescriptor() globally: metal2vulkan-runtime natively supports
-                # 4bpp BGR10_XR (554/555) and 2-plane 'b3a8' IOSurfaces, and rewriting 554/555 -> 115 (8bpp)
-                # breaks IOSurface stride/format matching in backboardd.
+                # to MTLPixelFormatRGBA16Float (115) ONLY for Weather processes on standalone textures and
+                # render pipelines to match the downgraded CAMetalLayer drawable format.
+                # Scoping strictly to Weather avoids unintended XR10 format rewrites in SpringBoard,
+                # Lock Screen Poster extensions (Liquid Glass), Maps, and backboardd IOSurfaces.
+                old_rs_helper = 'static bool isRenderServer() {return nativeIsRenderServer();}'
+                new_rs_helper = (
+                    'static bool isRenderServer() {return nativeIsRenderServer();}\n'
+                    'static bool fuxiNeedsXr10Remap() {\n'
+                    ' static const bool needed = []() {\n'
+                    '  const char *p = getprogname();\n'
+                    '  return p && (strstr(p, "Weather") != nullptr || strstr(p, "weather") != nullptr);\n'
+                    ' }();\n'
+                    ' return needed;\n'
+                    '}'
+                )
+                if old_rs_helper in updated:
+                    updated = updated.replace(old_rs_helper, new_rs_helper, 1)
+                else:
+                    raise SystemExit('fuxi gpu addon: NativeBridgeMetalFrontend isRenderServer anchor not found')
                 old_tex_new = (
                     '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
                     ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;'
@@ -1145,14 +1292,14 @@ def main():
                 new_tex_new = (
                     '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
                     ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
-                    ' if(!isRenderServer() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
+                    ' if(fuxiNeedsXr10Remap() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
                 )
                 if old_tex_new in updated:
                     updated = updated.replace(old_tex_new, new_tex_new, 1)
                 old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
                 new_rp_col = (
                     '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
-                    '  if(!isRenderServer() && fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
+                    '  if(fuxiNeedsXr10Remap() && fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
                     '  p->colors[i]={fuxiPf,(uint64_t)a.writeMask,'
                 )
                 if old_rp_col in updated:
@@ -1300,6 +1447,13 @@ def main():
     finally:
         for path, original in restores:
             path.write_text(original)
+        if m2v_patched:
+            m2v_cache = unixnu / '.cache/gpu-reference/metal2vulkan'
+            if (m2v_cache / '.git').exists():
+                subprocess.run(
+                    ['git', '-C', str(m2v_cache), 'checkout', '--', 'crates/metal2vulkan/src/memory/plan.rs'],
+                    check=False,
+                )
     wifi_report = None
     wifi_cache_report = None
     audio_report = None
@@ -1315,6 +1469,7 @@ def main():
         need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
         need_bt_audio = args.target != 'macos27' and args.audio
         need_appsync = args.target != 'macos27' and args.appsync
+        need_camera_v57 = args.target != 'macos27' and args.camera
         plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
                       if need_launchd else None)
         bluetoothd_path = ((args.os_bluetoothd.expanduser().resolve() if args.os_bluetoothd else (work / 'os-bluetoothd'))
@@ -1323,8 +1478,10 @@ def main():
                          if need_bt_audio else None)
         appsync_os_root = ((args.os_appsync_root.expanduser().resolve() if args.os_appsync_root else (work / 'os-appsync'))
                            if need_appsync else None)
-        if need_launchd or args.bluetooth or need_bt_audio or need_appsync:
-            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, appsync_os_root, args.keep_dmg, mod, work)
+        camera_v57_path = ((args.os_camera_v57.expanduser().resolve() if args.os_camera_v57 else (work / 'os-camera-v57'))
+                           if need_camera_v57 else None)
+        if need_launchd or args.bluetooth or need_bt_audio or need_appsync or need_camera_v57:
+            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, appsync_os_root, camera_v57_path, args.keep_dmg, mod, work)
 
         candidate_addon = work / 'gpuaddon.bin'
         subprocess.run(
@@ -1365,6 +1522,15 @@ def main():
             camera_dirs = []
             for prefix, relative in camera_report.get('directories', {}).items():
                 camera_dirs += [prefix, str(camera_dir / relative)]
+            if camera_v57_path is not None:
+                v57_sanitized = camera_dir / 'v57'
+                subprocess.run(
+                    [sys.executable, str(device / 'scripts/sanitize-camera-v57.py'),
+                     '--source', str(camera_v57_path), '--output', str(v57_sanitized)],
+                    cwd=device,
+                    check=True,
+                )
+                camera_dirs += ['camera-v57', str(v57_sanitized)]
             if camera_dirs:
                 camera_addon = work / 'gpuaddon-camera.bin'
                 subprocess.run(
@@ -1430,8 +1596,10 @@ def main():
             ]
             if args.absinthe_relay:
                 appleid_cmd += ['--absinthe-relay', args.absinthe_relay]
-            if args.fpengine_bin is not None:
-                appleid_cmd += ['--fpengine-bin', str(args.fpengine_bin)]
+            if args.anisetted_bin is not None:
+                appleid_cmd += ['--anisetted-bin', str(args.anisetted_bin)]
+            if args.sapd_bin is not None:
+                appleid_cmd += ['--sapd-bin', str(args.sapd_bin)]
             if args.fp_engines_dir is not None:
                 appleid_cmd += ['--fp-engines-dir', str(args.fp_engines_dir)]
             subprocess.run(appleid_cmd, cwd=device, check=True)

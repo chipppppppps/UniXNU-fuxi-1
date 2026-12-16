@@ -41,6 +41,7 @@ def main():
     }[args.target]
 
     src = device / 'camera/FuxiIspCapture.m'
+    vcp_cfg = device / 'camera/vcp_hevc.cfg'
     dylib = mc_dir / 'ISP.mediacapture'
 
     subprocess.run([
@@ -59,6 +60,7 @@ def main():
         '-framework', 'CoreFoundation',
         '-framework', 'CoreMedia',
         '-framework', 'CoreVideo',
+        '-framework', 'IOSurface',
         str(src),
         '-o', str(dylib),
     ], check=True)
@@ -79,6 +81,11 @@ def main():
         'codesign', '--force', '--sign', '-', '--pagesize', '4096',
         '--identifier', BUNDLE_ID, str(dylib),
     ], check=True)
+
+    if vcp_cfg.is_file():
+        dst_cfg = mc_dir / 'vcp_hevc.cfg'
+        shutil.copy2(vcp_cfg, dst_cfg)
+        dst_cfg.chmod(0o644)
 
     info = subprocess.run(['codesign', '-dvvv', str(dylib)], capture_output=True, text=True, check=True)
     match = re.search(r'^CDHash=([0-9a-f]{40})$', info.stderr, re.M)
