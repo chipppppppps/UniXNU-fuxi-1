@@ -1553,7 +1553,10 @@ def main():
             # failure: a modem build without the plists silently never registers.
             import base64, io, tarfile
             bb_dir = work / 'baseband-fw' / 'standalone'
-            src_dir = args.baseband_dir
+            # Resolve to absolute: addon-add-dir.py runs with cwd=unixnu, so a
+            # relative --baseband-dir (e.g. .cache/mav25-standalone) would
+            # resolve under UniXNU instead of this repo and not be found.
+            src_dir = args.baseband_dir.resolve() if args.baseband_dir is not None else None
             blob = os.environ.get('FUXI_MAV25_PLIST_B64', '').strip()
             if src_dir is None and blob:
                 bb_dir.mkdir(parents=True, exist_ok=True)
