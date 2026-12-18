@@ -150,7 +150,8 @@ def compile_from_record(rec, src, dst, extra=(), is_cpp=True):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
+    # -Oz: baseband+iris objects no longer fit at -Os (yigezhong011-ops round 70)
+    cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
     if is_cpp:
         cmd += ['-Wno-c99-designator', '-Wno-reorder-init-list',
                 '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier']
@@ -420,6 +421,39 @@ def main():
     compile_from_record(cxx_rec, pkg / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o', extra=bt_inc, is_cpp=True)
     bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c is built by build-sheng-source-storage.py
 
+    # Baseband (yigezhong011-ops/ios-fuxi Stage 7: FuxiModem + fuxi_ipa + COACHZ bridge;
+    # dormant unless boot-arg fuxi-modem=1 (survey) or fuxi-modem=15 (bring-up) is set).
+    FUXI_MODEM_CONST_TO_DATA = {
+        'FuxiModemProbe', 'FuxiModemRmtfs', 'FuxiModemTftp', 'ModemGlink', 'modem_qrtr',
+        'fuxi_modem', 'fuxi_ipa', 'FuxiModemFirmware', 'FuxiRpmhCorner', 'FuxiModemStubs', 'coachz_baseband',
+    }
+    def modem_const_to_data(stem, obj):
+        if stem in FUXI_MODEM_CONST_TO_DATA:
+            tmp = Path(str(obj) + '.r.o')
+            run(['xcrun', 'ld', '-r', '-arch', 'arm64e',
+                 '-rename_section', '__DATA', '__const', '__DATA', '__data', str(obj), '-o', str(tmp)])
+            tmp.replace(obj)
+    modem_inc = ['-I', pkg, '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Oz', '-Wno-error', '-w']
+    modem_objects = []
+    for src_name in ('FuxiModemProbe.cpp', 'FuxiModemRmtfs.cpp', 'FuxiModemTftp.cpp', 'coachz_baseband.cpp'):
+        src_p = pkg / src_name
+        dst = OUT / (src_p.stem + '.o')
+        compile_from_record(cxx_rec, src_p, dst, extra=modem_inc, is_cpp=True)
+        modem_const_to_data(src_p.stem, dst)
+        if src_p.stem == 'coachz_baseband':
+            late = OUT / 'coachz_baseband.late.o'
+            run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp', dst, late])
+            dst = late
+        modem_objects.append(dst)
+    for src_name in ('ModemGlink.c', 'modem_qrtr.c', 'fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c', 'FuxiRpmhCorner.c', 'FuxiModemStubs.c'):
+        src_p = pkg / src_name
+        dst = OUT / (src_p.stem + '.o')
+        rec = bsd_rec if src_name in ('fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c') else c_rec
+        compile_from_record(rec, src_p, dst, extra=modem_inc, is_cpp=False)
+        modem_const_to_data(src_p.stem, dst)
+        modem_objects.append(dst)
+
     c_objects = []
     for src in (
         fts_refer / 'FtsProtocol.c',
@@ -450,6 +484,7 @@ def main():
         *adsp_battery_objects,
         *video_objects,
         *bt_objects,
+        *modem_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({

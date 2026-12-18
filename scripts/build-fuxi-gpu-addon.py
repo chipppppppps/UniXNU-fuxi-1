@@ -1153,6 +1153,8 @@ def main():
     parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ Redwood fuxi-anisetted / optional Absinthe relay config)')
     parser.add_argument('--absinthe-relay', default='', help='Optional Mac/PC Absinthe relay host[:port] for libFuxiAppleID.dylib')
     parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted binary (Redwood pure C++20 apple-auth)')
+    parser.add_argument('--baseband', action='store_true', help='Bundle Mav25 Info/Options plist (FUXI_MAV25_PLIST_B64 tar.gz secret or --baseband-dir) under baseband-fw/standalone; skipped with a warning when absent')
+    parser.add_argument('--baseband-dir', type=Path, default=None, help='Local standalone tree containing Baseband/Mav25/{Info,Options}.plist')
     parser.add_argument('--video', action='store_true', help='Bundle QcomIris VPU firmware (vpu30_4v.mbn, fetched from the official Xiaomi OTA) under firmware/qcom/sm8550/fuxi/')
     parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-sapd binary (on-device FairPlay SAP Mescal signer)')
     parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreFP.so / libstoreapi.so')
@@ -1462,6 +1464,7 @@ def main():
     appleid_report = None
     camera_report = None
     video_report = None
+    baseband_report = None
     system_bundles = ()
     system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
@@ -1540,6 +1543,36 @@ def main():
                     check=True,
                 )
                 candidate_addon = camera_addon
+        if args.baseband:
+            # Mav25 plist-only staging (yigezhong011-ops): Fake Boot never downloads Sahara firmware,
+            # ABM only needs Baseband/Mav25/{Info,Options}.plist (~4 KiB) bind-mounted by
+            # fuxi-baseband-fw-mount.patch from /private/var/ngpu/baseband-fw/standalone.
+            # Apple plists are never committed: FUXI_MAV25_PLIST_B64 secret (tar.gz of the standalone
+            # tree) or --baseband-dir; absent -> warn and skip (modem will not register).
+            import base64, io, os, tarfile
+            bb_dir = work / 'baseband-fw' / 'standalone'
+            src_dir = args.baseband_dir
+            blob = os.environ.get('FUXI_MAV25_PLIST_B64', '').strip()
+            if src_dir is None and blob:
+                bb_dir.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(fileobj=io.BytesIO(base64.b64decode(blob)), mode='r:gz') as tf:
+                    tf.extractall(bb_dir, filter='data')
+                src_dir = bb_dir
+            plist = (src_dir / 'Baseband' / 'Mav25' / 'Info.plist') if src_dir else None
+            if plist is not None and plist.is_file():
+                bb_addon = work / 'gpuaddon-baseband.bin'
+                subprocess.run(
+                    [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                     str(candidate_addon), str(bb_addon),
+                     'baseband-fw/standalone', str(src_dir)],
+                    cwd=unixnu, check=True)
+                candidate_addon = bb_addon
+                baseband_report = {'plist': 'baseband-fw/standalone/Baseband/Mav25/Info.plist',
+                                   'bytes': plist.stat().st_size,
+                                   'sha256': hashlib.sha256(plist.read_bytes()).hexdigest()}
+            else:
+                print('WARNING: --baseband set but no Mav25 plist (FUXI_MAV25_PLIST_B64/--baseband-dir); skipping')
+                baseband_report = {'skipped': 'no Mav25 plist provided'}
         if args.video:
             # QcomIris VPU firmware: VideoProbe.cpp opens /private/var/ngpu/firmware/qcom/sm8550/fuxi/vpu30_4v.mbn
             # (Data addon root is /private/var/ngpu). The fuxi-signed image is fetched from the official Xiaomi
@@ -1747,6 +1780,8 @@ def main():
         report['camera_hal'] = camera_report
     if video_report is not None:
         report['video_firmware'] = video_report
+    if baseband_report is not None:
+        report['baseband_firmware'] = baseband_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'PASS: fuxi GPU+WiFi+Audio+BT+AppSync addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
