@@ -25,6 +25,11 @@ on:
         description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
         type: boolean
         default: false
+      modem:
+        description: "Baseband boot-arg fuxi-modem (15=on default: CommCenter+IPA+data, 1=survey, 0=off)"
+        type: choice
+        options: ["0", "1", "15"]
+        default: "15"
       absinthe_relay:
         description: "Optional Mac LAN Absinthe relay host[:port] for Apple ID / iCloud login (e.g. 192.168.1.25:16969)"
         type: string
@@ -55,6 +60,12 @@ jobs:
           repository: Mrioosts/UniXNU
           path: UniXNU
           submodules: recursive
+      - name: emit the configured /baseband ADT node (baseband step 1)
+        run: |
+          f=UniXNU/scripts/unixnu/devicetree.py
+          grep -q "for name in ('defaults', 'options', 'product', 'buttons'):" "$f"
+          sed -i '' "s/for name in ('defaults', 'options', 'product', 'buttons'):/for name in ('defaults', 'options', 'product', 'buttons', 'baseband'):/" "$f"
+          grep -q "'buttons', 'baseband'" "$f"
       - uses: actions/checkout@v4
         with:
           repository: Mrioosts/uefi-fuxi
@@ -219,6 +230,8 @@ jobs:
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
+        env:
+          FUXI_MAV25_PLIST_B64: ${{ secrets.FUXI_MAV25_PLIST_B64 }}
         run: |
           extra=()
           if [ "${{ inputs.root_image }}" = "true" ]; then
@@ -247,6 +260,7 @@ jobs:
             --appsync \
             --appleid \
             --video \
+            --baseband \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "$assets/os-launchd.plist" \
             --os-bluetoothd "$assets/bluetoothd" \
@@ -332,6 +346,26 @@ jobs:
           print(f'usb_debug enabled: kernel_args={len(cmdline)}/1000 B')
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
+          PY
+      - name: enable baseband boot-arg
+        if: ${{ inputs.modem != '0' && !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old = '  "thid_should_crash=0",\n'
+          new = '  "fuxi-modem=${{ inputs.modem }}",\n'
+          if old not in text:
+              raise SystemExit('Expected thid_should_crash in board.toml kernel_args')
+          updated = text.replace(old, new, 1)
+          p.write_text(updated)
+          board = tomllib.loads(updated)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f"modem=${{ inputs.modem }}: kernel_args={len(cmdline)}/1000 B")
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long with modem: {len(cmdline)} >= 1000')
           PY
       - name: package
         if: ${{ !inputs.root_image_only }}
