@@ -26,6 +26,7 @@ static const QcomPdDomain kDomains[] = {
 };
 
 static QcomQrtr gQrtr;
+const QcomQrtr *fuxi_qrtr(void) {return &gQrtr;}
 static ShengAdspChannel *gChannel;
 
 static int send(void *context, const uint8_t *packet, uint32_t length)
