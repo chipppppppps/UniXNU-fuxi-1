@@ -1153,7 +1153,7 @@ def main():
     parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ Redwood fuxi-anisetted / optional Absinthe relay config)')
     parser.add_argument('--absinthe-relay', default='', help='Optional Mac/PC Absinthe relay host[:port] for libFuxiAppleID.dylib')
     parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted binary (Redwood pure C++20 apple-auth)')
-    parser.add_argument('--baseband', action='store_true', help='Bundle Mav25 Info/Options plist (FUXI_MAV25_PLIST_B64 tar.gz secret or --baseband-dir) under baseband-fw/standalone; skipped with a warning when absent')
+    parser.add_argument('--baseband', action='store_true', help='Bundle Mav25 Info/Options plist under baseband-fw/standalone (from --baseband-dir, fetched by scripts/fetch-mav25-plist.py, or the legacy FUXI_MAV25_PLIST_B64 tar.gz secret); fails when absent')
     parser.add_argument('--baseband-dir', type=Path, default=None, help='Local standalone tree containing Baseband/Mav25/{Info,Options}.plist')
     parser.add_argument('--video', action='store_true', help='Bundle QcomIris VPU firmware (vpu30_4v.mbn, fetched from the official Xiaomi OTA) under firmware/qcom/sm8550/fuxi/')
     parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-sapd binary (on-device FairPlay SAP Mescal signer)')
@@ -1547,8 +1547,10 @@ def main():
             # Mav25 plist-only staging (yigezhong011-ops): Fake Boot never downloads Sahara firmware,
             # ABM only needs Baseband/Mav25/{Info,Options}.plist (~4 KiB) bind-mounted by
             # fuxi-baseband-fw-mount.patch from /private/var/ngpu/baseband-fw/standalone.
-            # Apple plists are never committed: FUXI_MAV25_PLIST_B64 secret (tar.gz of the standalone
-            # tree) or --baseband-dir; absent -> warn and skip (modem will not register).
+            # Apple plists are never committed: --baseband-dir (scripts/fetch-mav25-plist.py
+            # extracts them from the official IPSW at build time) or the legacy
+            # FUXI_MAV25_PLIST_B64 secret (tar.gz of the standalone tree). Absent is a hard
+            # failure: a modem build without the plists silently never registers.
             import base64, io, os, tarfile
             bb_dir = work / 'baseband-fw' / 'standalone'
             src_dir = args.baseband_dir
@@ -1571,8 +1573,9 @@ def main():
                                    'bytes': plist.stat().st_size,
                                    'sha256': hashlib.sha256(plist.read_bytes()).hexdigest()}
             else:
-                print('WARNING: --baseband set but no Mav25 plist (FUXI_MAV25_PLIST_B64/--baseband-dir); skipping')
-                baseband_report = {'skipped': 'no Mav25 plist provided'}
+                raise SystemExit('--baseband set but no Mav25 Info.plist: run '
+                                 'scripts/fetch-mav25-plist.py <dir> and pass --baseband-dir <dir> '
+                                 '(or set the legacy FUXI_MAV25_PLIST_B64 secret)')
         if args.video:
             # QcomIris VPU firmware: VideoProbe.cpp opens /private/var/ngpu/firmware/qcom/sm8550/fuxi/vpu30_4v.mbn
             # (Data addon root is /private/var/ngpu). The fuxi-signed image is fetched from the official Xiaomi
