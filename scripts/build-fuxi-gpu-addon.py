@@ -1551,7 +1551,7 @@ def main():
             # extracts them from the official IPSW at build time) or the legacy
             # FUXI_MAV25_PLIST_B64 secret (tar.gz of the standalone tree). Absent is a hard
             # failure: a modem build without the plists silently never registers.
-            import base64, io, os, tarfile
+            import base64, io, tarfile
             bb_dir = work / 'baseband-fw' / 'standalone'
             src_dir = args.baseband_dir
             blob = os.environ.get('FUXI_MAV25_PLIST_B64', '').strip()
