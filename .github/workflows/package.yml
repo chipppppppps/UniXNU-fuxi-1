@@ -227,11 +227,28 @@ jobs:
           python3 scripts/build-fuxi-sapd.py \
             --cache-dir .cache/unicorn-ios \
             --output "$RUNNER_TEMP/fuxi-sapd"
+      - name: restore mav25 plist cache
+        if: ${{ !inputs.root_image_only && inputs.modem != '0' }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/mav25-standalone
+          key: fuxi-mav25-plist-${{ inputs.os }}-${{ hashFiles('UniXNU-fuxi/scripts/fetch-mav25-plist.py', 'UniXNU-fuxi/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml') }}
+      - name: fetch mav25 baseband plists
+        # One-click baseband: Info/Options.plist are extracted from the official
+        # Apple IPSW at build time (hash-pinned), never committed, no secret.
+        if: ${{ !inputs.root_image_only && inputs.modem != '0' }}
+        working-directory: UniXNU-fuxi
+        run: |
+          if [ -f .cache/mav25-standalone/Baseband/Mav25/Info.plist ]; then
+            echo "mav25 plists restored from cache"
+          else
+            python3 scripts/fetch-mav25-plist.py .cache/mav25-standalone --os "${{ inputs.os }}"
+          fi
+          test -f .cache/mav25-standalone/Baseband/Mav25/Info.plist
+          test -f .cache/mav25-standalone/Baseband/Mav25/Options.plist
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
-        env:
-          FUXI_MAV25_PLIST_B64: ${{ secrets.FUXI_MAV25_PLIST_B64 }}
         run: |
           extra=()
           if [ "${{ inputs.root_image }}" = "true" ]; then
@@ -245,6 +262,9 @@ jobs:
           fi
           if [ -f "$RUNNER_TEMP/fuxi-sapd" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
             extra+=(--sapd-bin "$RUNNER_TEMP/fuxi-sapd" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
+          fi
+          if [ "${{ inputs.modem }}" != "0" ]; then
+            extra+=(--baseband --baseband-dir .cache/mav25-standalone)
           fi
           assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \
@@ -260,7 +280,6 @@ jobs:
             --appsync \
             --appleid \
             --video \
-            --baseband \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "$assets/os-launchd.plist" \
             --os-bluetoothd "$assets/bluetoothd" \
