@@ -31,7 +31,9 @@ extern "C" void sheng_battery_probe(void); // BatteryProbe.cpp, boot-arg battery
 extern "C" void sheng_audio_probe(void);  // AudioProbe.cpp, default audio=1 (silent serve; audio=0 disables)
 extern "C" void fuxi_camera_probe(void);  // FuxiCameraProbe.cpp, default camera=1 (AppleCamera IOService; camera=0 disables)
 extern "C" void fuxi_usb_probe(void);     // UsbProbe.cpp, boot-arg usb=1 (native AppleUSBXDCI device stack)
-extern "C" void sheng_video_probe(void);  // VideoProbe.cpp, QcomIris VPU hw decode (default sheng-video=1; 0 disables)
+extern "C" void sheng_video_probe(void);
+extern "C" void native_fuxi_modem_probe(void); // FuxiModemProbe.cpp, boot-arg fuxi-modem=15 (baseband; unset = dormant)
+extern "C" int qcom_reset_request(int mode); // BootUsbDebugGlue.c (mode 1 = fastboot)  // VideoProbe.cpp, QcomIris VPU hw decode (default sheng-video=1; 0 disables)
 extern "C" void fuxi_ir_probe(void);      // FuxiIrProbe.cpp, boot-arg ir-test=1..4 (IR blaster NEC test frame; unset = no-op)
 extern "C" void fuxi_cpufreq_wake(void);  // CpuFreqProbe.cpp: wake governor out of idlePoll immediately on input
 extern "C" void fuxi_gpu_dcvs_wake(void); // GpuPowerProbe.cpp: wake GPU DCVS out of idlePoll immediately on touch
@@ -204,6 +206,27 @@ void native_hid_input_probe(void) {
     fuxi_usb_probe();        // SM8550 DWC3 + AppleUSBXDCI native USB device stack (boot-arg usb=1), see UsbProbe.cpp
     fuxi_ir_probe();         // QUP2 SE1 ir-spi blaster test frame (boot-arg ir-test=1..4 only), see FuxiIrProbe.cpp
     sheng_video_probe();     // QcomIris VPU30 hw video decode (default sheng-video=1; 0 disables), see VideoProbe.cpp
+    {
+        unsigned modemMode = 0;
+        if (PE_parse_boot_argn("fuxi-modem", &modemMode, sizeof modemMode) && modemMode != 0) {
+            thread_t modemThread = THREAD_NULL;
+            if (kernel_thread_start([](void *, wait_result_t) { native_fuxi_modem_probe(); }, nullptr, &modemThread) == KERN_SUCCESS && modemThread)
+                thread_deallocate(modemThread);
+        }
+        unsigned autoFbSecs = 0;
+        if (PE_parse_boot_argn("fuxi-auto-fb", &autoFbSecs, sizeof autoFbSecs) && autoFbSecs >= 30) {
+            thread_t fbThread = THREAD_NULL;
+            if (kernel_thread_start([](void *arg, wait_result_t) {
+                unsigned secs = (unsigned)(uintptr_t)arg;
+                IOLog("[fuxi-autofb] armed: rebooting to fastboot in %u s\n", secs);
+                for (unsigned i = 0; i < secs; ++i) IOSleep(1000);
+                IOLog("[fuxi-autofb] timeout (%u s) -> rebooting to fastboot\n", secs);
+                IOSleep(100);
+                qcom_reset_request(1);
+            }, (void *)(uintptr_t)autoFbSecs, &fbThread) == KERN_SUCCESS && fbThread)
+                thread_deallocate(fbThread);
+        }
+    }
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!native_hid_load_status)
         native_hid_matching_load_status = OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
