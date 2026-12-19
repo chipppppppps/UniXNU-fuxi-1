@@ -17,7 +17,7 @@
 +// this file is the same unnamed namespace, so one brace pair here defines the entity the
 +// header declares and both startRoot and findRootLayout see one variable.
 +namespace {
-+const char *gRootPartitionName = "userdata";
++const char *gRootPartitionName = "unixnu";
 +}
 +
  extern "C" {

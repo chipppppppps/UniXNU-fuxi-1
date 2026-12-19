@@ -2,11 +2,12 @@
 """fuxi: build UniXNU/NativeMetal as an iOS 27 arm64e NativeAdrenoMetal bundle (step 1: compile + link)."""
 import concurrent.futures, os, subprocess, sys
 from pathlib import Path
-W = Path('/Users/kerfand/UniXNU-Fuxi-iOS27')
-NM = W / 'work/ref/foxnm'
-MESA_SRC = W / 'UniXNU/.cache/mesa-work'
-MESA_BLD = W / 'UniXNU/build/mesa-tu-ios27'
-OUT = W / 'work/nm-ios/out-fox'; OBJ = OUT / 'obj'; OBJ.mkdir(parents=True, exist_ok=True)
+W = Path(os.environ.get('FUXI_WORK', '/Users/kerfand/UniXNU-Fuxi-iOS27'))
+NM = Path(os.environ.get('FUXI_NM_SRC', W / 'work/ref/foxnm'))
+NM_IOS = Path(os.environ.get('FUXI_NM_IOS', W / 'work/nm-ios'))
+MESA_SRC = Path(os.environ.get('FUXI_MESA_SRC', W / 'UniXNU/.cache/mesa-work'))
+MESA_BLD = Path(os.environ.get('FUXI_MESA_BLD', W / 'UniXNU/build/mesa-tu-ios27'))
+OUT = Path(os.environ.get('FUXI_NM_OUT', NM_IOS / 'out-fox')); OBJ = OUT / 'obj'; OBJ.mkdir(parents=True, exist_ok=True)
 SDK = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
 TGT = ['-target', 'arm64e-apple-ios27.0', '-isysroot', SDK]
 only = sys.argv[1:]
@@ -14,7 +15,7 @@ def run(cmd, log):
     r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
     if r.returncode: Path(log).write_text(r.stdout + r.stderr)
     return r.returncode
-base = ['xcrun', 'clang++', '-std=c++20', *TGT, '-ferror-limit=0', f'-I{W}/work/nm-ios/compat', '-O2', '-g', '-Wno-missing-field-initializers', '-Wno-deprecated-declarations',
+base = ['xcrun', 'clang++', '-std=c++20', *TGT, '-ferror-limit=0', f'-I{NM_IOS}/compat', '-O2', '-g', '-Wno-missing-field-initializers', '-Wno-deprecated-declarations',
         f'-I{NM}/schema/include', f'-I{NM}/cpp/pm4-a740/include', f'-I{NM}/cpp/pm4-a740/third_party/mesa-registers/generated',
         f'-I{NM}/objc/NativeAdrenoMetalV2', f'-I{NM}/cpp/air-to-nir/include']
 mesa = ['xcrun', 'clang++', '-std=c++20', *TGT, '-O2', '-g', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1', '-DNM_AIR_HAS_MESA=1', '-DNDEBUG',
@@ -36,7 +37,7 @@ if os.environ.get('NMPROBE') == '1':
     PATCHES.append(("    fputs(line, stderr);\n    fflush(stderr);\n",
                     "    fputs(line, stderr);\n    fflush(stderr);\n    {static std::atomic<uint32_t> sFx{0}; if (sFx.fetch_add(1u) < 600u) os_log(OS_LOG_DEFAULT, \"fuxi-web %{public}s\", line);}\n"))
     PATCHES.append(("// Serializes nm_air_compile() on the device's single NmAirCompiler.",
-                    '#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-probe.inc"\n// Serializes nm_air_compile() on the device\'s single NmAirCompiler.'))
+                    f'#include "{NM_IOS}/fx-probe.inc"\n// Serializes nm_air_compile() on the device\'s single NmAirCompiler.'))
     PATCHES.append(("                nm_ios_report_metadata(mline);\n",
                     "                nm_ios_report_metadata(mline);\n                nm_v2_diag_logf(\"FXCACHE %s dir=%s sys=%s\", mline, cacheDir ? cacheDir : \"-\", sysCacheDir ? sysCacheDir : \"-\");\n"))
     mm = mm.replace("ast = nm_air_compile(st->_airCompiler, &req, &compiled);", "ast = (decltype(ast))fx_air_compile(st->_airCompiler, &req, &compiled);")
@@ -75,17 +76,17 @@ __attribute__((constructor)) static void fuxi_nm_cache_dir(void) {
     setenv("NATIVE_METAL_CACHE_DIR", "/private/var/mobile/Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache", 0);
 }
 '''
-mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-bgra.inc"\n'   # r376: BGRA framebuffer in backboardd
-mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-backlight.inc"\n'   # r401: CoreBrightness drives the panel (m2v parity)
-mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-als.inc"\n'   # r406: auto-brightness takes the virtual light sensor
-mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-rotate.inc"\n'   # r401: landscape without Apple's rotated textures
-mm += '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-clockquad.inc"\n'   # r413: Weather's globe without 10-bit extended range
+mm += f'\n#include "{NM_IOS}/fx-bgra.inc"\n'   # r376: BGRA framebuffer in backboardd
+mm += f'\n#include "{NM_IOS}/fx-backlight.inc"\n'   # r401: CoreBrightness drives the panel (m2v parity)
+mm += f'\n#include "{NM_IOS}/fx-als.inc"\n'   # r406: auto-brightness takes the virtual light sensor
+mm += f'\n#include "{NM_IOS}/fx-rotate.inc"\n'   # r401: landscape without Apple's rotated textures
+mm += f'\n#include "{NM_IOS}/fx-clockquad.inc"\n'   # r413: Weather's globe without 10-bit extended range
 # r413 probe: shaders that fail to translate, and the ones of Douyin's video draws, for reading on the Mac
-PATCHES.append(("// Wrap raw LLVM/AIR bitcode (BC", '#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-dump.inc"\n// Wrap raw LLVM/AIR bitcode (BC'))
+PATCHES.append(("// Wrap raw LLVM/AIR bitcode (BC", f'#include "{NM_IOS}/fx-dump.inc"\n// Wrap raw LLVM/AIR bitcode (BC'))
 PATCHES.append(("            nm_v2_diag_logf(\"AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s\",\n",
                 "            if (!strcmp(getprogname() ?: \"\", \"Weather\")) fx_dump_air(fn->_metallibData, fn->_name, detail);\n            nm_v2_diag_logf(\"AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s\",\n"))
 # r412 probe: inputs of the draws that sample video-sized textures, Douyin and bilibili only
-PATCHES.append(("\n@implementation NMV2RenderCommandEncoder\n", '\n#include "/Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/fx-draw.inc"\n@implementation NMV2RenderCommandEncoder\n'))
+PATCHES.append(("\n@implementation NMV2RenderCommandEncoder\n", f'\n#include "{NM_IOS}/fx-draw.inc"\n@implementation NMV2RenderCommandEncoder\n'))
 PATCHES.append(("                   message:@\"draw issued without valid compiled render pipeline state\"];\n        return NO;\n    }\n\n    NmV2DrawBundle bnd{};\n",
                 "                   message:@\"draw issued without valid compiled render pipeline state\"];\n        return NO;\n    }\n    fx_draw_probe(self, drawTail);\n\n    NmV2DrawBundle bnd{};\n"))
 for a, b in PATCHES:
@@ -102,7 +103,7 @@ if bad: sys.exit(1)
 
 # ---- link (arm64e PAC: rename callback-taking imports in the Rust archive, then rewrite indirect branches) ----
 import shutil
-FFI = W / 'work/nm-target-fox/arm64e-apple-ios/release/libnative_metal_v2_ffi.a'
+FFI = Path(os.environ.get('FUXI_NM_FFI', W / 'work/nm-target-fox/arm64e-apple-ios/release/libnative_metal_v2_ffi.a'))
 PAC_RENAMES = {'_pthread_create': '_nmb_pac_pthread_create', '__tlv_atexit': '_nmb_pac_tlv_atexit', '_atexit': '_nmb_pac_atexit',
                '___cxa_atexit': '_nmb_pac_cxa_atexit', '__dyld_register_func_for_add_image': '_nmb_pac_dyld_register_func_for_add_image',
                '__Unwind_Backtrace': '_nmb_pac_Unwind_Backtrace', '_dlsym': '_nmb_pac_dlsym'}
@@ -119,6 +120,7 @@ r = subprocess.run(['xcrun', 'clang++', *TGT, '-bundle', '-o', exe, *sorted(OBJ.
                     *sum([['-framework', f] for f in ('Foundation', 'Metal', 'IOSurface', 'IOKit', 'OSLog', 'CoreFoundation')], [])],
                    capture_output=True, text=True)
 if r.returncode: print(r.stderr[-3000:]); sys.exit(1)
-subprocess.run([sys.executable, W / 'UniXNU/scripts/rust-pac-rewrite.py', exe, OUT / 'NativeAdrenoMetal.map', pac.name], check=True)
+UNIXNU = Path(os.environ.get('FUXI_UNIXNU', W / 'UniXNU'))
+subprocess.run([sys.executable, UNIXNU / 'scripts/rust-pac-rewrite.py', exe, OUT / 'NativeAdrenoMetal.map', pac.name], check=True)
 subprocess.run(['strip', '-x', exe], check=True)
 print('linked', exe, exe.stat().st_size)

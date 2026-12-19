@@ -229,11 +229,10 @@ packed_data_ramdisk = true
 persistent_data = true
 
 [userdata]
-# Local change (256 GB fuxi, no "unixnu" partition): root image and persistent Data go to Android's userdata
-# partition (fastboot partition-size:userdata 0x3804BBB000, 4096-byte LBAs); first_lba from the 512 GB layout, only
-# the capacity is checked by the userdata step.
-first_lba = 3110976
-last_lba = 61850618
+# Dedicated 140 GiB "unixnu" GPT partition (sda33, 4096-byte LBAs) matching Mrioosts/UniXNU-fuxi
+# so Android's userdata stays untouched. ShengUfs-fuxi-root.patch defaults to "unixnu".
+first_lba = 87630592
+last_lba = 124331002
 lba_bytes = 4096
 
 [adt.chosen.u32]

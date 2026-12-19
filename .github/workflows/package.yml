@@ -1,9 +1,7 @@
 name: package
 
-# Standard UniXNU packaging workflow (docs/porting/packaging.md).
-# The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
-# baked into the images, so the run's artifacts belong to one device alone: download
-# them, then delete the run. Run it in a fork of this repository.
+# Kerfand/UniXNU-fuxi CI build adapted for macos-26 GitHub Actions + NativeMetal
+# and targeting the existing dedicated 140 GiB "unixnu" GPT partition (preserving Android).
 
 on:
   workflow_dispatch:
@@ -13,6 +11,10 @@ on:
         type: choice
         options: ["ios-27.0.1-24A446-v57ap"]
         default: "ios-27.0.1-24A446-v57ap"
+      build_nativemetal:
+        description: "Build and bundle NativeMetal (NativeAdrenoMetalNM.bundle, default GPU driver)"
+        type: boolean
+        default: true
       root_image:
         description: "Also build the sparse unixnu partition root image (requires [userdata] bounds in board.toml)"
         type: boolean
@@ -40,14 +42,14 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: Mrioosts/UniXNU
-          path: UniXNU
-          submodules: recursive
-      - uses: actions/checkout@v4
-        with:
           repository: Mrioosts/uefi-fuxi
           path: uefi-fuxi
           submodules: recursive
+      - name: checkout Kerfand/UniXNU and apply upstream patches
+        run: |
+          mkdir -p UniXNU
+          bash UniXNU-fuxi/scripts/apply-upstream-patches.sh UniXNU
+          ln -sfn "../../../UniXNU-fuxi/os-profiles/${{ inputs.os }}" "UniXNU/profiles/os/${{ inputs.os }}"
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
@@ -150,6 +152,100 @@ jobs:
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
           key: ${{ steps.bridge-cache.outputs.cache-primary-key }}
+      - name: build and pack NativeMetal
+        if: ${{ !inputs.root_image_only && inputs.build_nativemetal }}
+        run: |
+          set -euo pipefail
+          WORK="$PWD"
+          NM_SRC="$RUNNER_TEMP/foxnm"
+          NM_TARGET="$RUNNER_TEMP/nm-target-fox"
+          NM_OUT="$RUNNER_TEMP/nm-out-fox"
+          NM_BUNDLE="$NM_OUT/NativeAdrenoMetal.bundle"
+
+          git clone -q https://github.com/FoXLinne/NativeMetal.git "$NM_SRC"
+          git -C "$NM_SRC" checkout -q 3ecd503b7ec309c5a8fe9100212345f0791092fe
+          git -C "$NM_SRC" apply --whitespace=nowarn "$WORK/UniXNU-fuxi/upstream-patches/NativeMetal.patch"
+
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          RUSTC_BOOTSTRAP=1 SDKROOT="$SDK" IPHONEOS_DEPLOYMENT_TARGET=27.0 \
+            cargo +1.98.0 build --release \
+            -Z build-std=std,panic_unwind \
+            --target arm64e-apple-ios \
+            -p native-metal-v2-ffi \
+            --manifest-path "$NM_SRC/Cargo.toml" \
+            --target-dir "$NM_TARGET"
+
+          FUXI_WORK="$WORK" \
+          FUXI_UNIXNU="$WORK/UniXNU" \
+          FUXI_NM_SRC="$NM_SRC" \
+          FUXI_NM_IOS="$WORK/UniXNU-fuxi/scripts/nativemetal" \
+          FUXI_MESA_SRC="$WORK/UniXNU/.cache/mesa-work" \
+          FUXI_MESA_BLD="$WORK/UniXNU/build/mesa-tu-ios27" \
+          FUXI_NM_OUT="$NM_OUT" \
+          FUXI_NM_FFI="$NM_TARGET/arm64e-apple-ios/release/libnative_metal_v2_ffi.a" \
+            python3 "$WORK/UniXNU-fuxi/scripts/nativemetal/build-fox.py"
+
+          rm -rf "$NM_BUNDLE" && mkdir -p "$NM_BUNDLE"
+          python3 - "$RUNNER_TEMP/gpuaddon.bin" "$NM_BUNDLE/Info.plist" "$WORK/UniXNU/scripts/addon-add-dir.py" <<'PY'
+          import importlib.util, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("addon_add_dir", sys.argv[3])
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          for name, _mode, body in mod.read(sys.argv[1]):
+              if name.endswith("NativeAdrenoMetal.bundle/Info.plist"):
+                  Path(sys.argv[2]).write_bytes(body)
+                  print("Extracted Info.plist from", name, len(body), "bytes")
+                  raise SystemExit(0)
+          raise SystemExit("NativeAdrenoMetal.bundle/Info.plist not found in gpuaddon.bin")
+          PY
+
+          cp "$NM_OUT/NativeAdrenoMetal" "$NM_BUNDLE/NativeAdrenoMetal"
+          codesign --force --sign - --pagesize 4096 "$NM_BUNDLE"
+          CDHASH=$(codesign -dvvv "$NM_BUNDLE/NativeAdrenoMetal" 2>&1 | sed -n 's/^CDHash=//p')
+          [ -n "$CDHASH" ] || { echo "failed to read CDHash for NativeAdrenoMetalNM"; exit 1; }
+          echo "NativeAdrenoMetalNM CDHash=$CDHASH"
+
+          python3 "$WORK/UniXNU/scripts/addon-add-dir.py" \
+            "$RUNNER_TEMP/gpuaddon.bin" \
+            "$RUNNER_TEMP/gpuaddon-nm.bin" \
+            addons/NativeAdrenoMetalNM.bundle \
+            "$NM_BUNDLE"
+          mv "$RUNNER_TEMP/gpuaddon-nm.bin" "$RUNNER_TEMP/gpuaddon.bin"
+
+          # Keep owner-trust.bundle strictly at 7 ver=2 modules with sorted entries in mod 6.
+          python3 - "$RUNNER_TEMP/owner-trust.bundle" "$CDHASH" "$WORK/UniXNU/scripts/trust-append-module.py" <<'PY'
+          import struct, subprocess, sys
+          from pathlib import Path
+          trust_path, cdhash_hex, helper = sys.argv[1], sys.argv[2], sys.argv[3]
+          tc = Path(trust_path).read_bytes()
+          nmod = struct.unpack_from("<I", tc, 0)[0]
+          if nmod == 6:
+              tmp = trust_path + ".tmp"
+              subprocess.run([sys.executable, helper, trust_path, tmp, cdhash_hex], check=True)
+              Path(tmp).replace(trust_path)
+              print("Appended mod 6 with NativeAdrenoMetalNM CDHash")
+          elif nmod == 7:
+              o6 = struct.unpack_from("<I", tc, 4 + 6 * 4)[0]
+              ver = struct.unpack_from("<I", tc, o6)[0]
+              assert ver == 2, f"unexpected mod 6 version {ver}"
+              uuid = tc[o6 + 4:o6 + 20]
+              cnt = struct.unpack_from("<I", tc, o6 + 20)[0]
+              raw = tc[o6 + 24:o6 + 24 + cnt * 24]
+              assert len(tc) == o6 + 24 + cnt * 24, "unexpected trailing bytes in owner-trust.bundle"
+              entries = {raw[i:i + 20]: raw[i:i + 24] for i in range(0, len(raw), 24)}
+              hb = bytes.fromhex(cdhash_hex)
+              assert len(hb) == 20
+              entries[hb] = hb + bytes([2, 0, 0, 0])
+              new_tc = tc[:o6] + struct.pack("<I", 2) + uuid + struct.pack("<I", len(entries)) + b"".join(entries[k] for k in sorted(entries))
+              Path(trust_path).write_bytes(new_tc)
+              print(f"Merged NativeAdrenoMetalNM CDHash into mod 6: {cnt} -> {len(entries)}")
+          else:
+              raise SystemExit(f"unexpected trust module count: {nmod}")
+          addon = Path(trust_path).with_name("gpuaddon.bin").read_bytes()
+          assert struct.unpack_from("<Q", addon, 16)[0] == len(addon), "gpuaddon total_bytes mismatch"
+          print(f"Verified gpuaddon.bin size={len(addon)} bytes (<=64MiB: {len(addon) <= 64*1024*1024})")
+          PY
       - name: root policies
         working-directory: UniXNU-fuxi
         run: |
