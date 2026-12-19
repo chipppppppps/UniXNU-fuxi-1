@@ -156,7 +156,7 @@ jobs:
       - name: use the owner's existing persistent data seed
         if: ${{ !inputs.root_image_only }}
         run: |
-          data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
+          data_dir="UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
           mkdir -p "$data_dir"
           cp .ci/fuxi-data.dbr "$data_dir/fuxi-data.dbr"
           sha256sum "$data_dir/fuxi-data.dbr"
