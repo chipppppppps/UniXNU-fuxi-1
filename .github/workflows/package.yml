@@ -386,6 +386,32 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with modem: {len(cmdline)} >= 1000')
           PY
+      - name: prelink budget diagnostics
+        if: ${{ !inputs.root_image_only }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          old = (
+              "        if code_end > self.roots['__DATA']['va']:\n"
+              "            raise ValueError('Native code would collide with collection data')\n"
+          )
+          new = (
+              "        if code_end > self.roots['__DATA']['va']:\n"
+              "            data_va = self.roots['__DATA']['va']\n"
+              "            raise ValueError(f'Native code would collide with collection data: '\n"
+              "                             f'code_end={code_end:#x} data_va={data_va:#x} '\n"
+              "                             f'overflow={code_end - data_va:#x} end_kept={end_kept:#x}')\n"
+          )
+          patched = 0
+          for p in Path('UniXNU').glob('**/fileset_layout.py'):
+              text = p.read_text()
+              if old in text:
+                  p.write_text(text.replace(old, new, 1))
+                  patched += 1
+                  print(f'patched {p}')
+          if not patched:
+              raise SystemExit('prelink layout snippet not found')
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
