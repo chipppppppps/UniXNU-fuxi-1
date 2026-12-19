@@ -225,7 +225,7 @@ def main() -> None:
             raise SystemExit(f'missing source unit: {src}')
         obj = OUT / f'{stem}.o'
         log_path = OUT / f'{stem}.log'
-        cmd = [*flags, *defines, '-c', str(src), '-o', str(obj)]
+        cmd = [*flags, *defines, '-Oz', '-c', str(src), '-o', str(obj)]
         proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log_path.write_bytes(proc.stdout)
         if proc.returncode != 0:
