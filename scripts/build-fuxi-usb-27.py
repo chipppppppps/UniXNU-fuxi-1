@@ -416,6 +416,7 @@ def compile_from_record(rec, src, dst, extra=()):
             cmd.append(value)
         i += 1
     cmd += [
+        '-Oz',
         '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function',
         '-Wno-unused-const-variable', '-Wno-overloaded-virtual', '-Wno-c99-designator',
         '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
