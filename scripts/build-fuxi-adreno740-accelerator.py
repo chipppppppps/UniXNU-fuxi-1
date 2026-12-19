@@ -67,6 +67,7 @@ while i < len(args):
     if v in ('-MF', '-MJ'):
         i += 1
 cmd += [
+    '-Oz',
     '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
     '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual',
     '-I', str(ROOT / '.cache/xnu-work/osfmk'),
