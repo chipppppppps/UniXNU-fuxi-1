@@ -158,7 +158,7 @@ jobs:
         run: |
           data_dir="UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
           mkdir -p "$data_dir"
-          cp .ci/fuxi-data.dbr "$data_dir/fuxi-data.dbr"
+          cp UniXNU-fuxi/.ci/fuxi-data.dbr "$data_dir/fuxi-data.dbr"
           sha256sum "$data_dir/fuxi-data.dbr"
       - name: data seed
         if: ${{ !inputs.root_image_only }}
