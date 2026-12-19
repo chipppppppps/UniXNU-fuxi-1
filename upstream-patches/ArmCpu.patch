@@ -1,0 +1,124 @@
+# ArmCpu: changes against https://github.com/UniXNU/ArmCpu.git @ 1e2da72667d1ec681a15838639f84db534a30a9f
+# Local fuxi adaptations after the reviewed upstream integration.
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 44df0e8..f13a8bd 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -38,7 +38,50 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
+ // Boot core's own GIC registers read back once after enabling (own frame, the same one just written): 0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR,
+ // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
+ volatile uint32_t armcpu_gic_boot[8];
+-volatile uint32_t armcpu_core_timer[ARMCPU_SMP_SLOTS], armcpu_core_sgi[ARMCPU_SMP_SLOTS];   // per logical core: architectural timer interrupts and SGI 0 taken
++volatile uint32_t armcpu_core_timer[ARMCPU_SMP_SLOTS], armcpu_core_sgi[ARMCPU_SMP_SLOTS];
++extern "C" volatile uint32_t armcpu_ipi_matrix[8][8];
++extern "C" volatile uint64_t armcpu_sample[8][16];   // fuxi probe: the thread running when each core took its last 16 timer interrupts
++extern "C" volatile uint32_t armcpu_sample_n[8];
++extern "C" volatile uint32_t armcpu_timer_gap[8][5];   // fuxi probe: timer interrupts by the time since the previous one (<50us <200us <1ms <10ms more)
++volatile uint32_t armcpu_timer_gap[8][5];
++static uint64_t gTimerLast[8];
++extern "C" volatile uint32_t armcpu_timer_next[8][6];   // fuxi probe: after rtclock_intr, the ticks to the next deadline (<=0 <50us <200us <1ms <10ms more)
++volatile uint32_t armcpu_timer_next[8][6];
++// fuxi round 50: who asks for IPIs. Each signalCPU's caller chain (6 return addresses, slid; armcpu_ipi_ref is &rtclock_intr to unslide offline)
++extern "C" volatile uint64_t armcpu_ipi_bt[64][7], armcpu_ipi_ref, armcpu_timer_early[8];
++volatile uint64_t armcpu_ipi_bt[64][7], armcpu_ipi_ref, armcpu_timer_early[8];
++extern "C" boolean_t ml_validate_nofault (vm_offset_t, vm_size_t);
++static void armcpuIpiCaller ()
++{
++  uint64_t f[6] = {0};
++  uintptr_t fp = reinterpret_cast<uintptr_t> (__builtin_frame_address (0));
++  const uintptr_t lo = fp, hi = fp + 0x3000;   // stay inside this kernel stack: frames only move up, at most 12 KB
++  for (int i = 0; i < 6 && fp >= lo && fp < hi && (fp & 15) == 0 && ml_validate_nofault (fp, 16); ++i) {
++    f[i] = reinterpret_cast<const uint64_t *> (fp)[1] | 0xffff000000000000ULL;   // strip PAC: kernel addresses are all-ones on top
++    const uintptr_t next = reinterpret_cast<const uint64_t *> (fp)[0];
++    if (next <= fp) { break; }
++    fp = next;
++  }
++  uint64_t h = 1469598103934665603ULL;
++  for (int i = 0; i < 6; ++i) { h = (h ^ f[i]) * 1099511628211ULL; }
++  unsigned slot = static_cast<unsigned> (h >> 40) & 63;
++  for (int p = 0; p < 64; ++p, slot = (slot + 1) & 63) {
++    if (armcpu_ipi_bt[slot][6] == 0) {
++      for (int i = 0; i < 6; ++i) { armcpu_ipi_bt[slot][i] = f[i]; }
++      armcpu_ipi_bt[slot][6] = 1;
++      return;
++    }
++    bool same = true;
++    for (int i = 0; i < 6; ++i) { same = same && armcpu_ipi_bt[slot][i] == f[i]; }
++    if (same) { armcpu_ipi_bt[slot][6] = armcpu_ipi_bt[slot][6] + 1; return; }
++  }
++}
++volatile uint64_t armcpu_sample[8][16];
++extern "C" volatile uint64_t *volatile armcpu_blackbox;
++volatile uint64_t *volatile armcpu_blackbox;   // fuxi r416 probe: 8 words per core in memory that outlives a reset (FuxiHwdt.inc.c)
++volatile uint32_t armcpu_sample_n[8];
++extern "C" thread_t current_thread (void);   // fuxi probe: IPIs by sending and target logical core
++volatile uint32_t armcpu_ipi_matrix[8][8];   // per logical core: architectural timer interrupts and SGI 0 taken
+ static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1004+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+ static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
+ volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
+@@ -74,7 +117,6 @@ extern "C" boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean
+                                                         boolean_t (*migrate_local_timers) (void)) __attribute__((weak_import));
+ extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak_import));
+ extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+-extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+ extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
+ extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
+ extern "C" boolean_t ml_is_quiescing (void);
+@@ -1186,8 +1228,8 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
+   armcpu_psci_core &pc = gPsciCore[id];
+   const uint32_t mode = __atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE);
+   const bool ready = __atomic_load_n (&gPsciIdleReady, __ATOMIC_ACQUIRE) != 0;
+-  const bool sleeping = (&sheng_system_sleeping != nullptr && __atomic_load_n (&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) ||
+-                        ml_is_quiescing ();
++  // fuxi uses XNU's quiesce state directly, with no sheng sleep coordinator.
++  const bool sleeping = ml_is_quiescing ();
+   const bool panelOff = (&native_legacy_panel_off != nullptr && __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+   const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
+   const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);
+@@ -1292,6 +1334,14 @@ void ArmCpu::interrupt (void)
+     uint64_t id;
+     __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));
+     armcpu_irq_id=static_cast<uint32_t>(id & 0xffffff);
++    if (volatile uint64_t *const box = armcpu_blackbox) {
++      volatile uint64_t *const r = box + 8 * (logicalId & 7);
++      if ((id & 0xffffff) >= 1020) { r[0] = static_cast<uint32_t> (r[0]); }
++      else {
++        uint64_t pc; __asm__ volatile ("mrs %0, elr_el1" : "=r" (pc));
++        r[0] = (id & 0xffffff) | (1ULL << 32); r[1] = counter (); r[2] = pc; r[3] = reinterpret_cast<uint64_t> (current_thread ()); r[4] = r[4] + 1;
++      }
++    }
+     if ((id & 0xffffff) >= 1020) {
+       armcpu_irq_phase=0;
+       if (drained > 128) { armcpu_irq_long_drains = armcpu_irq_long_drains + 1; }
+@@ -1304,11 +1354,22 @@ void ArmCpu::interrupt (void)
+     if ((id & 0xffffff) == 27) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+       armcpu_core_timer[slot] = armcpu_core_timer[slot] + 1;
++      { const uint64_t now = counter (), last = gTimerLast[logicalId & 7]; gTimerLast[logicalId & 7] = now;
++        const uint64_t us = gCounterHz ? (now - last) * 1000000ULL / gCounterHz : 0;
++        const unsigned b = us < 50 ? 0 : us < 200 ? 1 : us < 1000 ? 2 : us < 10000 ? 3 : 4;
++        armcpu_timer_gap[logicalId & 7][b] = armcpu_timer_gap[logicalId & 7][b] + 1; }
++      { const uint32_t n = armcpu_sample_n[logicalId & 7]; armcpu_sample_n[logicalId & 7] = n + 1; armcpu_sample[logicalId & 7][n & 15] = reinterpret_cast<uint64_t> (current_thread ()); }
+       timerTaken (core, core.wakeOpen != 0);
+       wokenBy (core, 0);
+       armcpu_irq_phase=2;
++      { uint64_t cv, now; __asm__ volatile ("mrs %0, cntv_cval_el0\n mrs %1, cntvct_el0" : "=r" (cv), "=r" (now));
++        if (cv > now) { armcpu_timer_early[logicalId & 7] = armcpu_timer_early[logicalId & 7] + 1; } }
+       rtclock_intr (0);
+       armcpu_irq_phase=3;
++      { int64_t tv; __asm__ volatile ("mrs %0, cntv_tval_el0" : "=r" (tv)); const int32_t t = static_cast<int32_t> (tv);
++        const int64_t us = gCounterHz ? static_cast<int64_t> (t) * 1000000LL / static_cast<int64_t> (gCounterHz) : 0;
++        const unsigned b = t <= 0 ? 0 : us < 50 ? 1 : us < 200 ? 2 : us < 1000 ? 3 : us < 10000 ? 4 : 5;
++        armcpu_timer_next[logicalId & 7][b] = armcpu_timer_next[logicalId & 7][b] + 1; }
+     } else if ((id & 0xffffff) == 0) {
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+       armcpu_core_sgi[slot] = armcpu_core_sgi[slot] + 1;
+@@ -1356,6 +1417,8 @@ void ArmCpu::signalCPU (IOCPU *target)
+   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
+                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+   __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);
++  __atomic_fetch_add (&armcpu_ipi_matrix[logicalId & 7][peer->logicalId & 7], 1, __ATOMIC_RELAXED);
++  if (peer != this) { armcpu_ipi_ref = reinterpret_cast<uint64_t> (&rtclock_intr); armcpuIpiCaller (); }
+   // The kernel's cpu_signal path calls this on the sending core with interrupts masked, so that core's statistics need no lock and
+   // nothing runs between the two counter reads. The start-up IPI a core sends itself from initCPU is counted but neither stamped
+   // nor timed: the core takes it only when it first unmasks interrupts, which is not a cross-core delay, and on the boot core

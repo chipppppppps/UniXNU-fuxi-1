@@ -1,0 +1,278 @@
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -96,6 +96,7 @@
+ 	VFSATTR_WANTED(vfap, f_files);
+ 	VFSATTR_WANTED(vfap, f_ffree);
+ 	VFSATTR_WANTED(vfap, f_capabilities);
++	VFSATTR_WANTED(vfap, f_uuid);   /* fuxi round 264 */
+ 
+ 	return vfs_getattr(mp, vfap, ctx);
+ }
+@@ -412,7 +413,26 @@
+ 	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 
++	/* fuxi round 264/266: a volume UUID, the lower volume's. LaunchServices asks /private/preboot and the cryptex binds under it
++	 * for ATTR_VOL_UUID; binds under /private/preboot/Cryptexes/ answer /private/preboot's, as the grafted cryptex of an Apple
++	 * device does (native_reported_fsid in vfs_syscalls.c does the same for the file system ID). */
++	static uuid_t preboot_uuid;
++	static int preboot_uuid_known;
++	bool lower_uuid = false;
++	uuid_t uuid = {0};
+ 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
++		if (VFSATTR_IS_SUPPORTED(&vfa, f_uuid)) {
++			memcpy(uuid, vfa.f_uuid, sizeof(uuid));
++			lower_uuid = true;
++			if (strcmp(sp->f_mntonname, "/private/preboot") == 0) {
++				memcpy(preboot_uuid, uuid, sizeof(uuid));
++				preboot_uuid_known = 1;
++			}
++		}
++		if (strncmp(sp->f_mntonname, "/private/preboot/Cryptexes/", 27) == 0 && preboot_uuid_known) {
++			memcpy(uuid, preboot_uuid, sizeof(uuid));
++			lower_uuid = true;
++		}
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+ 			/* File IDs are the lower file system's and bindfs_vget resolves them, so its persistent object IDs and paths
+@@ -493,13 +513,13 @@
+ 		vol_attributes_attr_t * volattr = &vfap->f_attributes;
+ 
+ 		volattr->validattr.commonattr = 0;
+-		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
+ 		volattr->validattr.dirattr    = 0;
+ 		volattr->validattr.fileattr   = 0;
+ 		volattr->validattr.forkattr   = 0;
+ 
+ 		volattr->nativeattr.commonattr = 0;
+-		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
+ 		volattr->nativeattr.dirattr    = 0;
+ 		volattr->nativeattr.fileattr   = 0;
+ 		volattr->nativeattr.forkattr   = 0;
+@@ -507,6 +527,11 @@
+ 		VFSATTR_SET_SUPPORTED(vfap, f_attributes);
+ 	}
+ 
++	if (VFSATTR_IS_ACTIVE(vfap, f_uuid) && lower_uuid) {
++		memcpy(vfap->f_uuid, uuid, sizeof(uuid));
++		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
++	}
++
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_vol_name)) {
+ 		/* The name of the volume is the same as the directory we mounted on */
+ 		coveredvp = vfs_vnodecovered(mp);
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -85,6 +85,8 @@
+ 
+ vop_t * bindfs_vnodeop_p = NULL;
+ 
++fsid_t native_reported_fsid(mount_t mp);   /* fuxi round 267 (vfs_syscalls.c): cryptex binds answer /private/preboot's ID */
++
+ static int
+ bindfs_default(__unused struct vnop_generic_args * args)
+ {
+@@ -115,11 +117,11 @@
+ 			}
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+-				VATTR_RETURN(args->a_vap, va_fsid, vfs_statfs(vnode_mount(args->a_vp))->f_fsid.val[0]);
++				VATTR_RETURN(args->a_vap, va_fsid, native_reported_fsid(vnode_mount(args->a_vp)).val[0]);   /* fuxi round 267 */
+ 			}
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid64)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+-				VATTR_RETURN(args->a_vap, va_fsid64, vfs_statfs(vnode_mount(args->a_vp))->f_fsid);
++				VATTR_RETURN(args->a_vap, va_fsid64, native_reported_fsid(vnode_mount(args->a_vp)));
+ 			}
+ 			struct vnode * parent = vnode_parent(args->a_vp);
+ 			if (vnode_isvroot(args->a_vp)) {
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -58,6 +58,8 @@
+ #endif
+ 
+ #define ATTR_TIME_SIZE  -1
++
++fsid_t native_reported_fsid(mount_t mp);   /* fuxi round 266 (vfs_syscalls.c): reported file system ID */
+ 
+ static int readdirattr(vnode_t, struct fd_vn_data *, uio_t, struct attrlist *,
+     uint64_t, int *, int *, vfs_context_t ctx) __attribute__((noinline));
+@@ -1348,11 +1350,11 @@
+ 		ab.actual.commonattr |= ATTR_CMN_NAME;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+-		ATTR_PACK4(ab, mnt->mnt_vfsstat.f_fsid.val[0]);
++		{ uint32_t native_rd = (uint32_t)native_reported_fsid(mnt).val[0]; ATTR_PACK4(ab, native_rd); }
+ 		ab.actual.commonattr |= ATTR_CMN_DEVID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+-		ATTR_PACK8(ab, mnt->mnt_vfsstat.f_fsid);
++		{ fsid_t native_rf = native_reported_fsid(mnt); ATTR_PACK8(ab, native_rf); }
+ 		ab.actual.commonattr |= ATTR_CMN_FSID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJTYPE) {
+@@ -1766,15 +1768,13 @@
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+ 		if (mp) { /* caller needs real devid */
+-			ATTR_PACK4((*abp),
+-			    mp->mnt_vfsstat.f_fsid.val[0]);
++			{ uint32_t native_rd = (uint32_t)native_reported_fsid(mp).val[0]; ATTR_PACK4((*abp), native_rd); }
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (vp) {
+-			ATTR_PACK4((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
++			{ uint32_t native_rd = (uint32_t)native_reported_fsid(vp->v_mount).val[0]; ATTR_PACK4((*abp), native_rd); }
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_devid)) {
+ 			ATTR_PACK4((*abp), vap->va_devid);
+@@ -1785,15 +1785,13 @@
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+ 		if (mp) { /* caller needs real fsid */
+-			ATTR_PACK8((*abp),
+-			    mp->mnt_vfsstat.f_fsid);
++			{ fsid_t native_rf = native_reported_fsid(mp); ATTR_PACK8((*abp), native_rf); }
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (vp) {
+-			ATTR_PACK8((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid);
++			{ fsid_t native_rf = native_reported_fsid(vp->v_mount); ATTR_PACK8((*abp), native_rf); }
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (!return_valid || pack_invalid) {
+ 			fsid_t fsid = {{0}};
+@@ -2495,12 +2493,10 @@
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
+ 		if (mp) {
+-			ATTR_PACK4((*abp),
+-			    mp->mnt_vfsstat.f_fsid.val[0]);
++			{ uint32_t native_rd = (uint32_t)native_reported_fsid(mp).val[0]; ATTR_PACK4((*abp), native_rd); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+ 		} else if (vp) {
+-			ATTR_PACK4((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
++			{ uint32_t native_rd = (uint32_t)native_reported_fsid(vp->v_mount).val[0]; ATTR_PACK4((*abp), native_rd); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+@@ -2512,12 +2508,10 @@
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
+ 		if (mp) {
+-			ATTR_PACK8((*abp),
+-			    mp->mnt_vfsstat.f_fsid);
++			{ fsid_t native_rf = native_reported_fsid(mp); ATTR_PACK8((*abp), native_rf); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+ 		} else if (vp) {
+-			ATTR_PACK8((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid);
++			{ fsid_t native_rf = native_reported_fsid(vp->v_mount); ATTR_PACK8((*abp), native_rf); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -194,6 +194,7 @@
+ static int getutimes(user_addr_t usrtvp, struct timespec *tsp);
+ static int setutimes(vfs_context_t ctx, vnode_t vp, const struct timespec *ts, int nullflag);
+ static int sync_callback(mount_t, void *);
++fsid_t native_reported_fsid(mount_t mp);   /* fuxi round 266 */
+ static int munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+     user_addr_t bufp, int *sizep, boolean_t is_64_bit,
+     boolean_t partial_copy);
+@@ -3813,6 +3814,59 @@
+ 	return error;
+ }
+ 
++/*
++ * fuxi round 266: the OS cryptex as one volume with /private/preboot. On an Apple device the cryptex is grafted into the Preboot
++ * volume, so its files carry Preboot's file system ID; here /private/preboot is a bindfs and the cryptex's System and usr are binds
++ * of their own under it, each with its own ID. LaunchServices takes /private/preboot's ATTR_CMN_FSID as the Preboot volume and
++ * trusts a bundle only on that volume: WebKit's ExtensionKit extensions got developerType -1 and third-party apps could not find
++ * them (WKWebView, LaunchServices -10814). Binds mounted under /private/preboot/Cryptexes/ report /private/preboot's ID to user
++ * space (getattrlist, statfs); the kernel's own look-ups by ID are left alone.
++ * fuxi round 318: coreservicesd enumerates all mounts via getfsstat() into FileIDTree keyed by device id and aborts if two mounts
++ * share the same fsid ("FileIDTree: volume for device id ... already exists"); return each mount's real unique fsid to coreservicesd.
++ */
++fsid_t
++native_reported_fsid(mount_t mp)
++{
++	static fsid_t preboot;
++	static int preboot_known;
++	if (mp == NULL) {
++		fsid_t none = {{0}};
++		return none;
++	}
++	fsid_t fsid = mp->mnt_vfsstat.f_fsid;
++	if (strncmp(mp->mnt_vfsstat.f_fstypename, "bindfs", MFSNAMELEN) != 0) {
++		return fsid;
++	}
++	{
++		char fuxi_comm[32];
++		proc_selfname(fuxi_comm, sizeof(fuxi_comm));
++		if (strcmp(fuxi_comm, "coreservicesd") == 0) {
++			return fsid;
++		}
++	}
++	if (strcmp(mp->mnt_vfsstat.f_mntonname, "/private/preboot") == 0) {
++		preboot = fsid;
++		preboot_known = 1;
++	} else if (strncmp(mp->mnt_vfsstat.f_mntonname, "/private/preboot/Cryptexes/", 27) == 0) {
++		if (!preboot_known) {
++			vnode_t covered = mp->mnt_vnodecovered;
++			mount_t parent = covered != NULLVP ? covered->v_mount : NULL;
++			while (parent != NULL && strcmp(parent->mnt_vfsstat.f_mntonname, "/private/preboot") != 0) {
++				covered = parent->mnt_vnodecovered;
++				parent = covered != NULLVP ? covered->v_mount : NULL;
++			}
++			if (parent != NULL) {
++				preboot = parent->mnt_vfsstat.f_fsid;
++				preboot_known = 1;
++			}
++		}
++		if (preboot_known) {
++			fsid = preboot;
++		}
++	}
++	return fsid;
++}
++
+ void
+ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ {
+@@ -3827,7 +3872,7 @@
+ 	sfs->f_bavail = vsfs->f_bavail;
+ 	sfs->f_files = vsfs->f_files;
+ 	sfs->f_ffree = vsfs->f_ffree;
+-	sfs->f_fsid = vsfs->f_fsid;
++	sfs->f_fsid = native_reported_fsid(mp);
+ 	/*
+ 	 * The SystemOS volume is a union over the root volume, and an Apple device has their files on one system partition: BaseBoard's
+ 	 * BSPathExistsOnSystemPartition compares this number for /System with the one for a daemon's executable. Report one number.
+@@ -14674,7 +14719,7 @@
+ 		sfs.f_bavail = (user64_long_t)sfsp->f_bavail;
+ 		sfs.f_files = (user64_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
+-		sfs.f_fsid = sfsp->f_fsid;
++		sfs.f_fsid = mp ? native_reported_fsid(mp) : sfsp->f_fsid;
+ 		sfs.f_owner = sfsp->f_owner;
+ 		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
+@@ -14748,7 +14793,7 @@
+ 		}
+ 		sfs.f_files = (user32_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user32_long_t)sfsp->f_ffree;
+-		sfs.f_fsid = sfsp->f_fsid;
++		sfs.f_fsid = mp ? native_reported_fsid(mp) : sfsp->f_fsid;
+ 		sfs.f_owner = sfsp->f_owner;
+ 		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);

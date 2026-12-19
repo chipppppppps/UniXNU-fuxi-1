@@ -1,0 +1,114 @@
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -88,6 +88,86 @@
+ #include <miscfs/devfs/fdesc.h>
+ 
+ #include <security/mac_internal.h>
++
++/* fuxi round 258 probe: why third-party WKWebView cannot find WebKit's extensions (LaunchServices -10814) while Safari can.
++ * Every MAC vnode denial for bili-universal, MobileSafari and lsd whose path touches cryptex, preboot, ExtensionKit, WebKit or
++ * ngpu is printed with the path the kernel resolves (what Sandbox sees), plus the first 40 denials of bili-universal on any path.
++ * The first open by bili-universal also prints where /System/Cryptexes/OS/.../WebContentExtension.appex resolves and the cryptex
++ * view's boot stages. */
++extern volatile int native_cryptex_os_stage, native_cryptex_os_status, native_ls_store_status;
++static int fuxi_webprobe_hits, fuxi_webprobe_any, fuxi_webprobe_once;
++static int
++fuxi_webprobe_who(void)
++{
++	const char *n = proc_best_name(current_proc());
++	if (!strcmp(n, "bili-universal")) {
++		return 1;
++	}
++	if (!strcmp(n, "MobileSafari")) {
++		return 2;
++	}
++	if (!strcmp(n, "lsd")) {
++		return 3;
++	}
++	return 0;
++}
++static void
++fuxi_webprobe(const char *op, struct vnode *vp, const char *extra, size_t extralen, int error)
++{
++	if (!error || vp == NULLVP) {
++		return;
++	}
++	const int who = fuxi_webprobe_who();
++	if (!who) {
++		return;
++	}
++	char *path = zalloc(ZV_NAMEI);
++	int len = MAXPATHLEN;
++	if (vn_getpath(vp, path, &len) == 0) {
++		const bool hit = strnstr(path, "Cryptex", MAXPATHLEN) || strnstr(path, "ExtensionKit", MAXPATHLEN) || strnstr(path, "preboot", MAXPATHLEN) ||
++		    strnstr(path, "WebKit", MAXPATHLEN) || strnstr(path, "/ngpu", MAXPATHLEN) ||
++		    (extra && extralen && (strnstr(extra, "Cryptex", extralen) || strnstr(extra, "ExtensionKit", extralen) ||
++		    strnstr(extra, "preboot", extralen) || strnstr(extra, "WebKit", extralen)));
++		const bool any = who == 1 && os_atomic_inc(&fuxi_webprobe_any, relaxed) <= 40;
++		if ((hit && os_atomic_inc(&fuxi_webprobe_hits, relaxed) <= 400) || any) {
++			printf("fuxi-webprobe %s[%d] %s err %d %s%s%.*s%s\n", proc_best_name(current_proc()), proc_getpid(current_proc()), op,
++			    error, path, extra ? " +[" : "", extra ? (int)MIN(extralen, 200) : 0, extra ? extra : "", extra ? "]" : "");
++		}
++	}
++	zfree(ZV_NAMEI, path);
++}
++static void
++fuxi_webprobe_cryptex(void)
++{
++	if (fuxi_webprobe_who() != 1 || os_atomic_xchg(&fuxi_webprobe_once, 1, relaxed)) {
++		return;
++	}
++	static const char *const paths[] = {
++		"/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist",
++		"/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist",
++		"/private/preboot/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist",
++		"/System/Cryptexes/OS",
++	};
++	printf("fuxi-webprobe cryptex stage %d status %d ls_store %d\n", native_cryptex_os_stage, native_cryptex_os_status,
++	    native_ls_store_status);
++	char *path = zalloc(ZV_NAMEI);
++	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
++		vnode_t vp = NULLVP;
++		int error = vnode_lookup(paths[i], 0, &vp, vfs_context_kernel());
++		int len = MAXPATHLEN;
++		path[0] = 0;
++		if (!error) {
++			(void)vn_getpath(vp, path, &len);
++			const char *fs = vp->v_mount ? vp->v_mount->mnt_vfsstat.f_fstypename : "?";
++			const char *on = vp->v_mount ? vp->v_mount->mnt_vfsstat.f_mntonname : "?";
++			printf("fuxi-webprobe lookup %s -> 0 real %s fs %s on %s\n", paths[i], path, fs, on);
++			vnode_put(vp);
++		} else {
++			printf("fuxi-webprobe lookup %s -> %d\n", paths[i], error);
++		}
++	}
++	zfree(ZV_NAMEI, path);
++}
+ 
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
+@@ -954,6 +1034,7 @@
+ 	VFS_KERNEL_DEBUG_START1(29, vp);
+ 	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
+ 	VFS_KERNEL_DEBUG_END1(29, vp);
++	fuxi_webprobe("access", vp, NULL, 0, error);
+ 	return error;
+ }
+ 
+@@ -1695,6 +1776,8 @@
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
++	fuxi_webprobe_cryptex();
++	fuxi_webprobe("open", vp, NULL, 0, error);
+ 	return error;
+ }
+ 
+@@ -2080,6 +2163,7 @@
+ 	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(68, vp);
++	fuxi_webprobe("stat", vp, NULL, 0, error);
+ 	return error;
+ }
+ 

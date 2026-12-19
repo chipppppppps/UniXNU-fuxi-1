@@ -1,0 +1,227 @@
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1011,10 +1011,43 @@
+ 	return result;
+ }
+ 
++/*
++ * fuxi: the shader cache of the native Metal plugin (UniXNU NativeMetal, metal-cache-access). Its compiler output is kept below
++ * /private/var/mobile/Library/Caches/org.unixnu.metal; the render server (backboardd) and SpringBoard run it, and their sandbox profiles
++ * name no such directory, so every boot compiled each UI shader again (200-700 ms each) and the screen was drawn piece by piece.
++ * mobile (501) and root get the vnode checks of that tree, and the creation of its root in a Caches directory, in place of the policies'
++ * verdict (not unlink: vn_authorize_unlink inlines its check, and its changed shape left APFS's call unmatched).
++ * Cheap on purpose (every file operation passes here): a uid test, then at most four parent names, no path strings.
++ */
++static const char fuxi_metal_cache_name[] = "org.unixnu.metal";
++static bool __attribute__((noinline))
++fuxi_metal_cache_vnode(vfs_context_t ctx, struct vnode *vp, struct componentname *cnp)
++{
++	const uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
++	if (uid != 501 && uid != 0) {
++		return false;
++	}
++	if (cnp && vp && cnp->cn_nameptr && cnp->cn_namelen == sizeof(fuxi_metal_cache_name) - 1
++	    && 0 == strncmp(cnp->cn_nameptr, fuxi_metal_cache_name, sizeof(fuxi_metal_cache_name) - 1)
++	    && vp->v_name && 0 == strcmp(vp->v_name, "Caches")) {
++		return true;
++	}
++	for (int depth = 0; vp && depth < 4; ++depth, vp = vp->v_parent) {
++		const char *name = vp->v_name;
++		if (name && 0 == strcmp(name, fuxi_metal_cache_name)) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ int
+ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+     int acc_mode)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 	int mask;
+@@ -1110,6 +1143,9 @@
+ mac_vnode_check_create(vfs_context_t ctx, struct vnode *dvp,
+     struct componentname *cnp, struct vnode_attr *vap)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, cnp)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1181,6 +1217,9 @@
+ mac_vnode_check_deleteextattr(vfs_context_t ctx, struct vnode *vp,
+     const char *name)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1252,6 +1291,9 @@
+ mac_vnode_check_getattr(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp, struct vnode_attr *va)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1275,6 +1317,9 @@
+ mac_vnode_check_getattrlist(vfs_context_t ctx, struct vnode *vp,
+     struct attrlist *alist, uint64_t options)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1571,6 +1616,9 @@
+ mac_vnode_check_getextattr(vfs_context_t ctx, struct vnode *vp,
+     const char *name, struct uio *uio)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1665,6 +1713,9 @@
+ int
+ mac_vnode_check_listextattr(vfs_context_t ctx, struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1688,6 +1739,9 @@
+ mac_vnode_check_lookup_preflight(vfs_context_t ctx, struct vnode *dvp,
+     const char *path, size_t pathlen)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1738,6 +1792,9 @@
+ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+     struct componentname *cnp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, cnp)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1760,6 +1817,9 @@
+ int
+ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1809,6 +1869,9 @@
+ int
+ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1879,6 +1942,9 @@
+     struct vnode *fvp, struct componentname *fcnp, struct vnode *tdvp,
+     struct vnode *tvp, struct componentname *tcnp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, fdvp, NULL) && fuxi_metal_cache_vnode(ctx, tdvp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2008,6 +2074,9 @@
+ mac_vnode_check_setattrlist(vfs_context_t ctx, struct vnode *vp,
+     struct attrlist *alist)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2031,6 +2100,9 @@
+ mac_vnode_check_setextattr(vfs_context_t ctx, struct vnode *vp,
+     const char *name, struct uio *uio)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2099,6 +2171,9 @@
+ mac_vnode_check_setowner(vfs_context_t ctx, struct vnode *vp, uid_t uid,
+     gid_t gid)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2122,6 +2197,9 @@
+ mac_vnode_check_setutimes(vfs_context_t ctx, struct vnode *vp,
+     struct timespec atime, struct timespec mtime)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2146,6 +2224,9 @@
+ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2194,6 +2275,9 @@
+ mac_vnode_check_truncate(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2219,6 +2303,9 @@
+ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 

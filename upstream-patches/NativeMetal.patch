@@ -1,0 +1,866 @@
+# NativeMetal: changes against https://github.com/FoXLinne/NativeMetal @ 3ecd503b7ec309c5a8fe9100212345f0791092fe
+# selected small heap texture and bindless scratch optimizations from UniXNU/NativeMetal @ 9ab2d5afa41a32601cbdb9a6d870a22409c403e9
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index d41c42f..b6124d1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -237,6 +237,8 @@ enum class AirArgKind : uint8_t {
+     RenderTargetInput,
+     ArgumentBuffer,
+     VisibleFunctionTable,
++    AmplificationId,
++    AmplificationCount,
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 49eb743..7701a8a 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -176,6 +176,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseVertex;
+         } else if (key == "air.base_instance") {
+             arg.kind = AirArgKind::BaseInstance;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
++        } else if (key == "air.amplification_count") {
++            arg.kind = AirArgKind::AmplificationCount;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
+         } else if (key == "air.vertex_input") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a9dc6e6..0df7f8a 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1724,6 +1724,13 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            // One view per draw: the driver reports no vertex amplification beyond a count of 1.
++            case AirArgKind::AmplificationId:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                break;
++            case AirArgKind::AmplificationCount:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
++                break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+@@ -2264,6 +2271,20 @@ private:
+             if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
+                 cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
+                 AirVal zv = make_zero_val(c.type_id);
++                // fuxi: the Metal 3.2+ compilers (metalfe-32023) write a constexpr sampler as a constant pointer: bit 63 is the mark, the
++                // low bits are the old @__air_sampler_state word, and a field at its default (no compare, lod 0..max) is left zero.
++                // Taken for a null pointer, every sample went through the unbound sampler slot 0 (Douyin's video was one flat colour).
++                if (cur_mod_->types[c.type_id].addr_space == 2u) {
++                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, c.elems[0]);
++                    const uint64_t raw = ic && ic->kind == ValueKind::ConstInt ? ic->int_val : 0ull;
++                    if (raw >> 63) {
++                        uint64_t w = raw & ~(1ull << 63);
++                        if (((w >> 16) & 0xFull) == 0ull) w |= 8ull << 16;
++                        if (((w >> 40) & 0xFFFFull) == 0ull) w |= 0x7bffull << 40;
++                        PointerRef pr = inline_sampler_ptr(w, 0ull, "__air_sampler_state", zv.ptr.pointee_tid);
++                        if (pr.kind == PtrKind::InlineSampler) {zv.ptr = pr; zv.is_ptr = true; return zv;}
++                    }
++                }
+                 zv.ptr.is_null_or_dead_const = true;
+                 return zv;
+             }
+@@ -2292,6 +2313,60 @@ private:
+         return make_zero_val(c.type_id);
+     }
+ 
++    // One bindless slot [176..191] per distinct constexpr sampler state of the stage.
++    PointerRef inline_sampler_ptr(uint64_t raw0, uint64_t raw1, const std::string &name, uint32_t pointee) {
++        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
++        uint32_t slot = 0;
++        uint32_t stage_idx = 0;
++        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
++            slot = rkit->second;
++            stage_idx = slot - 176u;
++        } else {
++            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
++            if (stage_idx >= 16u) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
++                return PointerRef{};
++            }
++            slot = 176u + stage_idx;
++            inline_sampler_slot_by_raw_[raw_key] = slot;
++
++            NmAirInlineSamplerInfo si{};
++            si.desc_slot = slot;
++            si.desc_set = stage_desc_set();
++            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
++            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
++            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
++            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
++            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
++            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
++            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
++            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
++            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
++            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
++            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
++            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
++            si.raw_state[0] = raw0;
++            si.raw_state[1] = raw1;
++            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name.c_str());
++            meta_.inline_samplers.push_back(si);
++
++            AirArgMeta fake_arg{};
++            fake_arg.location_index = stage_idx;
++            fake_arg.address_space = 2;
++            fake_arg.arg_name = name;
++            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
++        }
++
++        PointerRef pr;
++        pr.kind = PtrKind::InlineSampler;
++        pr.metal_index = stage_idx;
++        pr.desc_slot = slot;
++        pr.pointee_tid = pointee;
++        pr.byte_offset = nir_imm_int(&b_, 0);
++        return pr;
++    }
++
+     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
+         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
+         if (fc_it != cur_mod_->global_to_fc_index.end()) {
+@@ -2326,56 +2401,8 @@ private:
+                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
+                 }
+             }
+-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+-            uint32_t slot = 0;
+-            uint32_t stage_idx = 0;
+-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+-                slot = rkit->second;
+-                stage_idx = slot - 176u;
+-            } else {
+-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+-                if (stage_idx >= 16u) {
+-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+-                    return PointerRef{};
+-                }
+-                slot = 176u + stage_idx;
+-                inline_sampler_slot_by_raw_[raw_key] = slot;
+-
+-                NmAirInlineSamplerInfo si{};
+-                si.desc_slot = slot;
+-                si.desc_set = stage_desc_set();
+-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+-                si.raw_state[0] = raw0;
+-                si.raw_state[1] = raw1;
+-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
+-                meta_.inline_samplers.push_back(si);
+-
+-                AirArgMeta fake_arg{};
+-                fake_arg.location_index = stage_idx;
+-                fake_arg.address_space = 2;
+-                fake_arg.arg_name = gv.name;
+-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+-            }
+-
+-            PointerRef pr;
+-            pr.kind = PtrKind::InlineSampler;
+-            pr.metal_index = stage_idx;
+-            pr.desc_slot = slot;
+-            pr.pointee_tid = gv.value_type_id;
+-            pr.byte_offset = nir_imm_int(&b_, 0);
+-
++            PointerRef pr = inline_sampler_ptr(raw0, raw1, gv.name, gv.value_type_id);
++            if (pr.kind != PtrKind::InlineSampler) return PointerRef{};
+             const_global_ptrs_[gkey] = pr;
+             return pr;
+         }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 827dd93..b8ccef9 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -51,7 +51,7 @@ bool a740_preamble_consts_enabled() {
+     return sEnabled;
+ }
+ 
+-constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67";
++constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67-fx415";
+ constexpr const char *kRevisionMesaSuffix = "+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index fbb4e34..c695893 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1058,7 +1058,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+     } else if (is_tiled63) {
+         if (params->tex_type == NM_A740_TEX_1D ||
+             params->tex_type == NM_A740_TEX_3D ||
+-            params->tex_type == NM_A740_TEX_BUFFER || mips > 1u) {
++            params->tex_type == NM_A740_TEX_BUFFER ||
++            (mips > 1u && params->array_pitch_bytes == 0u)) {   // fuxi r411: a pyramid needs its own layer size
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+@@ -1197,7 +1198,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+          params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+          params->pixel_format == NM_FMT_STENCIL8 ||
+          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+-    if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
++    if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) || (is_tiled63 && mips > 1u) ||
+         (is_compressed && is_tiled63 && params->width < 16u)) {
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
+     }
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index eaabb70..012b52c 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2283,11 +2283,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
+                 if (!record_only) {
+                     if (fb_fetch_only) {
+-                        rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
++                        rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                         if (rs != NM_EMIT_OK) return rs;
+                         return dst_writer.emit_a740_fb_fetch_barrier();
+                     }
+-                    rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
++                    rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                     if (rs != NM_EMIT_OK) return rs;
+                     if (!sDisableScopedFenceSync && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
+                         const uint32_t b_src = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+@@ -4294,6 +4294,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                  static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_barrier_tile_limit)) {
+                                 fb_fetch_pre_vsc_demote = true;
+                             }
++                            // fuxi r383: the compositor's glass passes are full-screen load+store FB-fetch passes of few draws on the
++                            // LINEAR scanout surface; the 2-4 tile GMEM load/store alone costs ~0.7-0.9 ms each, 5-7 times a frame
++                            // (r382). Draw them in SYSMEM.
++                            // r385: only passes that resume a surface an earlier pass of this batch drew (the first, full-screen pass has large
++                            // overlaps and is faster in GMEM: 0.9-1.1 ms against 1.3-1.9).
++                            bool resumes_target = false;
++                            for (uint32_t j = 0u; j < ci && !resumes_target; ++j) {
++                                if (commands[j].opcode != NM_CMD_BEGIN_PASS ||
++                                    commands[j].payload_bytes < sizeof(NmRenderPassBeginPayload)) continue;
++                                NmRenderPassBeginPayload prev{};
++                                std::memcpy(&prev, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(prev));
++                                resumes_target = prev.color_count >= 1u && prev.colors[0].va == rp.colors[0].va;
++                            }
++                            if (resumes_target &&
++                                limits.chip_id == NM_ADRENO740_CHIP_ID && gmem_active_tiles > 1u && pass_draw_count <= 96u &&
++                                rp.color_count == 1u && !rp.has_depth_stencil &&
++                                (rp.sample_count ? rp.sample_count : 1u) == 1u &&
++                                rp.colors[0].va != 0ULL && rp.colors[0].layout == NM_LAYOUT_LINEAR &&
++                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
++                                rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
++                                fb_fetch_pre_vsc_demote = true;
++                            }
+                         }
+                         // SB6_FS_TEX reload points: when the body binds framebuffer-fetch pipelines,
+                         // split it right after each such bind and emit the load from IB1 between the
+@@ -5122,6 +5144,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
+                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
+                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
++                                if (is_fb_fetch_pass) pe.flags |= (1u << 10);   // fuxi r383: F in the pass profile
+                                 pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
+                                 pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
+                                 pe.ts_start_slot = prof_gmem_start;
+@@ -7854,8 +7877,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+ 
+             case NM_CMD_BARRIER: {
+-                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);
+                 if (t_prof.armed) t_prof.cur_barriers++;
++                if (writer.in_pass()) {
++                    st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
++                    if (st != NM_EMIT_OK) return st;
++                    break;
++                }
++                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);
+                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
+                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 34fd7a1..6b55d52 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1439,7 +1439,7 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
+     va_end(ap);
+     if (n <= 0) return;
+     // Driver messages carry formats, sizes, selectors and error text only, so they are public.
+-    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
++    os_log(nm_v2_os_log(), "fuxi-web nmv2-err #%u: %{public}s", seq, msg);
+ #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+     nm_ios_log_error_row(msg);
+ #endif
+@@ -9341,6 +9341,7 @@ @interface NMV2Texture : NMV2Object <MTLTexture> {
+     uint8_t _swizzle[4];
+     NmV2LinearMipLayout _mipLayout;
+     BOOL _hasMipLayout;
++    BOOL _fxSplitDS;   // fuxi r412: Depth32Float_Stencil8 pyramid kept as D32F levels, then S8 levels at _mipLayout.layer_size_bytes
+     uint16_t _nmPixelFormat;
+     uint16_t _layout;
+     uint32_t _hwSampleCount;
+@@ -10810,8 +10811,33 @@ - (void)dealloc {
+     __unsafe_unretained NMV2VisibleFunctionTable *fragmentVFTs[kNMV2MaxComputeBufferSlots];
+ };
+ 
++struct NMV2BindlessRefStorage {
++    uint64_t stackIds[64];
++    uint32_t stackGens[64];
++    uint16_t stackKinds[64];
++    uint16_t stackFlags[64];
++    uint8_t stackWrites[64];
++    uint32_t stackCount = 0u;
++    std::vector<uint64_t> heapIds;
++    std::vector<uint32_t> heapGens;
++    std::vector<uint16_t> heapKinds;
++    std::vector<uint16_t> heapFlags;
++    std::vector<uint8_t> heapWrites;
++    inline void reset() noexcept {
++        stackCount = 0u;
++        if (__builtin_expect(!heapIds.empty(), 0)) {
++            heapIds.clear();
++            heapGens.clear();
++            heapKinds.clear();
++            heapFlags.clear();
++            heapWrites.clear();
++        }
++    }
++};
++
+ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+ @public
++    NMV2BindlessRefStorage _cbBlRefs[2];
+     NMV2Lock _lock;
+     __weak id<MTLDevice> _device;
+     NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
+@@ -11074,6 +11100,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     uint32_t _singleSampleResolveCount;
+     NMV2RenderSlotTable *_slots;
+     BOOL _ownsSlots;
++    std::unique_ptr<NMV2BindlessRefStorage[]> _parallelBlRefs;
+     uint32_t _viewportCount;
+     uint32_t _scissorCount;
+     BOOL _viewportScissorDirty;
+@@ -13297,6 +13324,49 @@ @interface MTLSharedTextureHandle (NMV2SharedTextureHandleSPI)
+ - (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
+ @end
+ 
++// fuxi r411: mip pyramid of a 1x TILE6_3 depth texture (Weather's VFX engine asks for one; nil made it trap).
++// Same rules as Mesa fd6_layout.c: pitch(level) = align(pitch0 >> level, pitchalign), rows aligned per level, every level tiled.
++// One layer only: the backend accepts a full-size view of a tiled texture at offset 0 or at its own slice stride.
++static BOOL nm_v2_compute_tiled_depth_mip_layout(NSUInteger width, NSUInteger height, uint16_t fmt, NSUInteger sampleCount,
++                                                 NSUInteger mips, NSUInteger layers, NmV2LinearMipLayout *out) {
++    if (!out || sampleCount > 1 || mips < 2 || mips > 15 || layers != 1) return NO;
++    if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        // fuxi r412: a D32F pyramid (levels must be contiguous for the sampler) followed by an S8 pyramid; see _fxSplitDS.
++        NmV2LinearMipLayout st{};
++        if (!nm_v2_compute_tiled_depth_mip_layout(width, height, NM_FMT_DEPTH32_FLOAT, 1, mips, 1, out) ||
++            !nm_v2_compute_tiled_depth_mip_layout(width, height, NM_FMT_STENCIL8, 1, mips, 1, &st)) return NO;
++        out->total_bo_bytes += st.total_bo_bytes;
++        return YES;
++    }
++    NmV2LinearMipLayout ml{};
++    NmA740Tiled63Layout t{};
++    uint64_t off = 0;
++    uint32_t pitch0 = 0;
++    for (NSUInteger l = 0; l < mips; ++l) {
++        const uint32_t w = (uint32_t)((width >> l) ? (width >> l) : 1), h = (uint32_t)((height >> l) ? (height >> l) : 1);
++        if (nm_a740_compute_tiled63_layout(w, h, fmt, 1u, 1u, &t) != NM_EMIT_OK) return NO;
++        if (l == 0) pitch0 = t.pixel_pitch;
++        const uint32_t a = t.pitch_align_bytes;
++        const uint32_t pitch = ((pitch0 >> l) + a - 1u) & ~(a - 1u);
++        const uint64_t size = (((uint64_t)pitch * t.pixel_height_aligned) + 4095ULL) & ~4095ULL;
++        if (pitch < t.pixel_pitch || off + size > UINT32_MAX) return NO;
++        ml.level_offset[l] = (uint32_t)off;
++        ml.level_pitch[l] = pitch;
++        ml.level_size[l] = (uint32_t)size;
++        off += size;
++    }
++    ml.width0 = (uint32_t)width;
++    ml.height0 = (uint32_t)height;
++    ml.mip_levels = (uint32_t)mips;
++    ml.array_layers = (uint32_t)layers;
++    ml.cpp = t.cpp;
++    ml.pitchalign_shift = t.pitchalign_rel + 6u;
++    ml.layer_size_bytes = (uint32_t)off;
++    ml.total_bo_bytes = off * (uint64_t)layers;
++    *out = ml;
++    return YES;
++}
++
+ @implementation NMV2Texture
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
+ - (instancetype)init {
+@@ -14615,11 +14685,47 @@ - (void)getBytes:(void *)pixelBytes
+     [self getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0
+         fromRegion:region mipmapLevel:level slice:0];
+ }
++// fuxi r412: the S8 pyramid behind a split Depth32Float_Stencil8 pyramid, as a texture of its own.
++- (NMV2Texture *)_fxStencilPyramid {
++    NMV2Texture *root = self;
++    while (root->_parentTexture && [root->_parentTexture isKindOfClass:[NMV2Texture class]] && ((NMV2Texture *)root->_parentTexture)->_fxSplitDS)
++        root = (NMV2Texture *)root->_parentTexture;
++    NmV2Device *dev = nm_v2_dev_ptr(root->_device, root->_backendBox);
++    NmV2LinearMipLayout ml{};
++    if (!dev || root->_res.token_id == 0 ||
++        !nm_v2_compute_tiled_depth_mip_layout(root->_desc.width, root->_desc.height, NM_FMT_STENCIL8, 1, root->_mipLayout.mip_levels, 1, &ml)) return nil;
++    NmV2ResourceInfo info{};
++    if (nm_v2_resource_create_view_with_layout(dev, root->_res.token_id, root->_res.token_generation, root->_res.token_kind, root->_res.token_flags,
++                                               NM_RES_TEXTURE_VIEW, NM_LAYOUT_TILED_6_3, root->_mipLayout.layer_size_bytes, ml.total_bo_bytes,
++                                               NM_FMT_STENCIL8, ml.width0, ml.height0, ml.level_pitch[0], &info) != NM_V2_OK) return nil;
++    NMV2Texture *s8 = [[NMV2Texture alloc] init];
++    s8->_device = root->_device;
++    s8->_backendBox = root->_backendBox;
++    s8->_parentTexture = root;
++    s8->_res = info;
++    s8->_desc = [root->_desc copy];
++    s8->_desc.pixelFormat = MTLPixelFormatStencil8;
++    s8->_physRange = root->_physRange;
++    s8->_bytesPerRow = ml.level_pitch[0];
++    s8->_bytesPerImage = (NSUInteger)ml.layer_size_bytes;
++    s8->_layerSizeBytes = ml.layer_size_bytes;
++    s8->_mipLayout = ml;
++    s8->_hasMipLayout = YES;
++    s8->_nmPixelFormat = NM_FMT_STENCIL8;
++    s8->_layout = NM_LAYOUT_TILED_6_3;
++    s8->_hwSampleCount = 1u;
++    nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannelsDefault, s8->_swizzle);
++    return s8;
++}
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                     textureType:(MTLTextureType)textureType
+                                          levels:(NSRange)levelRange
+                                          slices:(NSRange)sliceRange
+                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
++    if (_fxSplitDS && (uint64_t)pixelFormat == 261ULL /* MTLPixelFormatX32_Stencil8 */)
++        return [[self _fxStencilPyramid] newTextureViewWithPixelFormat:MTLPixelFormatStencil8 textureType:textureType
++                                                                levels:NSMakeRange(_baseMipLevel + levelRange.location, levelRange.length)
++                                                                slices:sliceRange swizzle:swizzle];
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !_desc) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+@@ -14682,7 +14788,8 @@ - (void)getBytes:(void *)pixelBytes
+          ((uint64_t)pixelFormat == 500ULL || (uint64_t)pixelFormat == 505ULL ||
+           (uint64_t)pixelFormat == 520ULL || (uint64_t)pixelFormat == 525ULL));
+     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
+-    const uint16_t viewFmt = isX32Stencil8View
++    const uint16_t viewFmt = (_fxSplitDS && (uint64_t)pixelFormat == 260ULL) ? (uint16_t)NM_FMT_DEPTH32_FLOAT
++        : isX32Stencil8View
+         ? (uint16_t)NM_FMT_STENCIL8
+         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
+                           : (isConvertedYCbCrView
+@@ -14744,7 +14851,7 @@ - (void)getBytes:(void *)pixelBytes
+             sliceRange.location != 0 || sliceRange.length != parentSlices) {
+             return nil;
+         }
+-    } else if (_layout == NM_LAYOUT_TILED_6_3) {
++    } else if (_layout == NM_LAYOUT_TILED_6_3 && !_hasMipLayout) {
+         // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
+         const BOOL fullSurface =
+             (levelRange.location == 0 && levelRange.length == parentMips &&
+@@ -14880,6 +14987,8 @@ - (void)getBytes:(void *)pixelBytes
+             viewLayerSize = (uint32_t)(_mipLayout.level_size[absBaseLevel] / (uint64_t)viewD);
+         }
+     }
++    if (_layout == NM_LAYOUT_TILED_6_3 && _hasMipLayout && levelRange.length == 1 && sliceRange.length == 1)
++        viewLayerSize = _mipLayout.level_size[_baseMipLevel + levelRange.location];   // fuxi r411
+     view->_layerSizeBytes = viewLayerSize;
+     view->_hwDescWidth = hwW;
+     view->_hwDescHeight = hwH;
+@@ -14889,6 +14998,7 @@ - (void)getBytes:(void *)pixelBytes
+     view->_mipLayout = _mipLayout;
+     view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
+     view->_nmPixelFormat = viewFmt;
++    view->_fxSplitDS = (_fxSplitDS && (uint64_t)pixelFormat == 260ULL);
+     view->_layout = _layout;
+     view->_hwSampleCount = nm_v2_tex_hw_sample_count(self);
+     view->_gpuReadOnly = _gpuReadOnly;
+@@ -15460,9 +15570,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
+     // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1). On iOS/A725 (ubwc_unorm_snorm_int_compatible=false),
+     // allow UBWC for compositor linear<->sRGB/FP16 backdrop targets while skipping other view textures.
++    // UniXNU #75: small heap textures rarely amortize UBWC flag initialization.
++    const BOOL isSmallHeapRt = (uint64_t)desc.width * (uint64_t)desc.height < 32768ULL;
+     const BOOL wantUbwc =
+         (sampleCount == 1) &&
+-        !sDisableHeapUbwc &&
++        !sDisableHeapUbwc && !isSmallHeapRt &&
+ #if TARGET_OS_IPHONE
+         (((usage & MTLTextureUsagePixelFormatView) == 0) ||
+          nm_v2_a725_ubwc_view_safe_compositor(desc.pixelFormat)) &&
+@@ -15528,17 +15640,25 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         align = 4096ULL;
+         hasMip = YES;
+     } else if (isDepthStencil) {
+-        if (mips > 1 || is3D) return nil;
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+-            return nil;
+-        }
++        if (is3D) return nil;
+         layout = NM_LAYOUT_TILED_6_3;
+-        pitch = tiled.pixel_pitch;
+-        layerSizeBytes = tiled.layer_size;
+-        totalBytes = tiled.total_bo_bytes;
+         align = 4096ULL;
++        if (mips > 1) {   // fuxi r411
++            if (!nm_v2_compute_tiled_depth_mip_layout(desc.width, desc.height, fmt, sampleCount, mips, slices, &mipLayout)) return nil;
++            pitch = mipLayout.level_pitch[0];
++            layerSizeBytes = mipLayout.layer_size_bytes;
++            totalBytes = mipLayout.total_bo_bytes;
++            hasMip = YES;
++        } else {
++            NmA740Tiled63Layout tiled{};
++            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
++                return nil;
++            }
++            pitch = tiled.pixel_pitch;
++            layerSizeBytes = tiled.layer_size;
++            totalBytes = tiled.total_bo_bytes;
++        }
+     } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -15595,6 +15715,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         }
+     }
+ 
++    const BOOL splitDS = (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 && hasMip);   // fuxi r412
+     uint64_t off = 0;
+     if (![self _allocateOffset:&off size:totalBytes align:align
+                 explicitOffset:explicitOff hasExplicitOffset:hasExplicit]) {
+@@ -15609,7 +15730,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     NmV2ResourceInfo info{};
+     if (nm_v2_resource_alloc_in_heap(
+             dev, _res.token_id, _res.token_generation, _res.token_kind, _res.token_flags,
+-            NM_RES_TEXTURE_2D, off, totalBytes, (uint32_t)align, fmt, layout,
++            NM_RES_TEXTURE_2D, off, totalBytes, (uint32_t)align, splitDS ? (uint16_t)NM_FMT_DEPTH32_FLOAT : fmt, layout,
+             (uint32_t)desc.width, (uint32_t)desc.height, pitch, &info) != NM_V2_OK) {
+         [self _reclaimAliasableRangeOffset:off size:totalBytes];
+         if (nm_v2_diag_sky_enabled()) {
+@@ -15637,7 +15758,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     tex->_layerSizeBytes = layerSizeBytes;
+     tex->_mipLayout = mipLayout;
+     tex->_hasMipLayout = hasMip;
+-    tex->_nmPixelFormat = fmt;
++    tex->_fxSplitDS = splitDS;
++    tex->_nmPixelFormat = splitDS ? (uint16_t)NM_FMT_DEPTH32_FLOAT : fmt;
+     tex->_layout = layout;
+     tex->_hwSampleCount = (uint32_t)sampleCount;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+@@ -24142,8 +24264,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+             return nil;
+         }
+         NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
+-        if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
+-            id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
++        if (stex->_fxSplitDS || stencilAtt.level > 0 || stencilAtt.slice > 0) {
++            id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:(stex->_fxSplitDS ? (MTLPixelFormat)261 : stex.pixelFormat)
+                                                           textureType:MTLTextureType2D
+                                                                levels:NSMakeRange(stencilAtt.level, 1)
+                                                                slices:NSMakeRange(stencilAtt.slice, 1)];
+@@ -25274,6 +25396,18 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    // fuxi r411: a level of a tiled depth pyramid is copied through a view of that level alone.
++    if (s->_layout == NM_LAYOUT_TILED_6_3 && s->_hasMipLayout) {
++        id<MTLTexture> lv = [s newTextureViewWithPixelFormat:s.pixelFormat textureType:MTLTextureType2D
++                                                      levels:NSMakeRange(sourceLevel, 1) slices:NSMakeRange(sourceSlice, 1)];
++        if ([lv isKindOfClass:[NMV2Texture class]]) { s = (NMV2Texture *)lv; sourceLevel = 0; sourceSlice = 0; }
++    }
++    // fuxi r411: a level of a tiled depth pyramid is copied through a view of that level alone.
++    if (d->_layout == NM_LAYOUT_TILED_6_3 && d->_hasMipLayout) {
++        id<MTLTexture> lv = [d newTextureViewWithPixelFormat:d.pixelFormat textureType:MTLTextureType2D
++                                                      levels:NSMakeRange(destinationLevel, 1) slices:NSMakeRange(destinationSlice, 1)];
++        if ([lv isKindOfClass:[NMV2Texture class]]) { d = (NMV2Texture *)lv; destinationLevel = 0; destinationSlice = 0; }
++    }
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -25281,6 +25415,18 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+         return;
+     }
++    // fuxi r412: between a combined texture and a split pyramid the depth plane is copied (the pyramid's stencil is not filled).
++    if (s->_fxSplitDS != d->_fxSplitDS) {
++        NMV2Texture *c = s->_fxSplitDS ? d : s;
++        const NSUInteger slice = s->_fxSplitDS ? destinationSlice : sourceSlice;
++        if (c->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++            id<MTLTexture> p = [c newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float textureType:MTLTextureType2D
++                                                         levels:NSMakeRange(0, 1) slices:NSMakeRange(slice, 1)];
++            if ([p isKindOfClass:[NMV2Texture class]]) {
++                if (s->_fxSplitDS) { d = (NMV2Texture *)p; destinationSlice = 0; } else { s = (NMV2Texture *)p; sourceSlice = 0; }
++            }
++        }
++    }
+     if (s->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+         d->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+@@ -25909,6 +26055,12 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    // fuxi r411: a level of a tiled depth pyramid is copied through a view of that level alone.
++    if (d->_layout == NM_LAYOUT_TILED_6_3 && d->_hasMipLayout) {
++        id<MTLTexture> lv = [d newTextureViewWithPixelFormat:d.pixelFormat textureType:MTLTextureType2D
++                                                      levels:NSMakeRange(destinationLevel, 1) slices:NSMakeRange(destinationSlice, 1)];
++        if ([lv isKindOfClass:[NMV2Texture class]]) { d = (NMV2Texture *)lv; destinationLevel = 0; destinationSlice = 0; }
++    }
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -26453,6 +26605,12 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         return;
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
++    // fuxi r411: a level of a tiled depth pyramid is copied through a view of that level alone.
++    if (s->_layout == NM_LAYOUT_TILED_6_3 && s->_hasMipLayout) {
++        id<MTLTexture> lv = [s newTextureViewWithPixelFormat:s.pixelFormat textureType:MTLTextureType2D
++                                                      levels:NSMakeRange(sourceLevel, 1) slices:NSMakeRange(sourceSlice, 1)];
++        if ([lv isKindOfClass:[NMV2Texture class]]) { s = (NMV2Texture *)lv; sourceLevel = 0; sourceSlice = 0; }
++    }
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -29573,20 +29731,15 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+     NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+     NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+     uint64_t vbSizes[kNMV2MaxVertexBindings]{};
+-    struct NMV2BindlessRefStorage {
+-        uint64_t stackIds[64];
+-        uint32_t stackGens[64];
+-        uint16_t stackKinds[64];
+-        uint16_t stackFlags[64];
+-        uint8_t stackWrites[64];
+-        uint32_t stackCount = 0u;
+-        std::vector<uint64_t> heapIds;
+-        std::vector<uint32_t> heapGens;
+-        std::vector<uint16_t> heapKinds;
+-        std::vector<uint16_t> heapFlags;
+-        std::vector<uint8_t> heapWrites;
+-    };
+-    NMV2BindlessRefStorage blRefs[2];
++    NMV2BindlessRefStorage *blRefs = nullptr;
++    if (__builtin_expect(!_ownsSlots, 1)) {
++        blRefs = _cmdBuf->_cbBlRefs;
++    } else {
++        if (!_parallelBlRefs) {
++            _parallelBlRefs = std::make_unique<NMV2BindlessRefStorage[]>(2);
++        }
++        blRefs = _parallelBlRefs.get();
++    }
+     uint32_t blCount = 0u;
+ 
+     const BOOL pipelineJustChanged = _pipelineStateDirty;
+@@ -29786,6 +29939,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                                         uint32_t fbFetchMask) -> BOOL {
+             if (blCount >= 2u) return NO;
+             NMV2BindlessRefStorage &rs = blRefs[blCount];
++            rs.reset();
+             // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
+             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
+             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+@@ -32909,6 +33063,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                               NmV2Device *dev = nullptr) {
+     char errBuf[384];
+     const char *detail = nm_v2_fetch_dev_err(dev, errBuf, sizeof(errBuf));
++    static std::atomic<uint32_t> sFxNil{0};   // fuxi r411: an app that asserts on nil leaves its reason on serial
++    if (sFxNil.fetch_add(1u) < 8u)
++        os_log_error(OS_LOG_DEFAULT, "fuxi-web gpu nil texture %{public}s rc=%d fmt=%lu type=%lu %lux%lu mips=%lu arr=%lu samp=%lu usage=0x%lx %{public}s",
++                     reason, rc, (unsigned long)(desc ? desc.pixelFormat : 0), (unsigned long)(desc ? desc.textureType : 0),
++                     (unsigned long)(desc ? desc.width : 0), (unsigned long)(desc ? desc.height : 0), (unsigned long)(desc ? desc.mipmapLevelCount : 0),
++                     (unsigned long)(desc ? desc.arrayLength : 0), (unsigned long)(desc ? desc.sampleCount : 0), (unsigned long)(desc ? desc.usage : 0), detail);
+     nm_v2_oslog_err("%s -> nil (%s rc=%d mtlFmt=%lu nmFmt=%u type=%lu %lux%lu mips=%lu arr=%lu samp=%lu storage=%lu usage=0x%lx%s%s)",
+                     method, reason, rc,
+                     (unsigned long)(desc ? desc.pixelFormat : 0),
+@@ -33135,10 +33295,50 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+ 
+     if (isDepthStencil) {
+         // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+-        if (mips > 1 || is3D) {
++        // fuxi r411: 1x pyramids of D32F/D16/S8 are laid out like Mesa's.
++        NmV2LinearMipLayout dml{};
++        if (is3D || (mips > 1 && !nm_v2_compute_tiled_depth_mip_layout(desc.width, desc.height, fmt, sampleCount, mips, layers, &dml))) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+             return nil;
+         }
++        if (mips > 1) {
++            const BOOL splitDS = (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8);   // fuxi r412
++            const uint16_t resFmt = splitDS ? (uint16_t)NM_FMT_DEPTH32_FLOAT : fmt;
++            NmV2ResourceInfo info{};
++            int32_t arc = NM_V2_OK;
++            for (int attempt = 0; attempt < 2; ++attempt) {
++                info = NmV2ResourceInfo{};
++                arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, dml.total_bo_bytes, 4096, resFmt, NM_LAYOUT_TILED_6_3,
++                                                       (uint32_t)desc.width, (uint32_t)desc.height, dml.level_pitch[0], 0, &info);
++                if (arc == NM_V2_OK) break;
++                if (attempt == 0) [st _reclaimGpuMemoryForAllocFailure];
++            }
++            if (arc != NM_V2_OK) {
++                nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_mips_alloc_err", desc, fmt, arc, st->_dev);
++                return nil;
++            }
++            NMV2Texture *tex = [[NMV2Texture alloc] init];
++            tex->_device = (id<MTLDevice>)self;
++            tex->_backendBox = st->_backendBox;
++            tex->_res = info;
++            tex->_desc = [desc copy];
++            tex->_bytesPerRow = dml.level_pitch[0];
++            tex->_bytesPerImage = (NSUInteger)dml.layer_size_bytes;
++            tex->_layerSizeBytes = dml.layer_size_bytes;
++            tex->_mipLayout = dml;
++            tex->_hasMipLayout = YES;
++            tex->_fxSplitDS = splitDS;
++            tex->_bufferOffset = 0;
++            tex->_nmPixelFormat = resFmt;
++            tex->_layout = NM_LAYOUT_TILED_6_3;
++            tex->_hwSampleCount = (uint32_t)sampleCount;
++            nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            static std::atomic<uint32_t> sMade{0};
++            if (sMade.fetch_add(1u) < 3u)
++                os_log_error(OS_LOG_DEFAULT, "fuxi-web gpu depth pyramid fmt=%u %lux%lu mips=%lu layers=%lu usage=0x%lx", (unsigned)fmt,
++                             (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)mips, (unsigned long)layers, (unsigned long)desc.usage);
++            return tex;
++        }
+         NmA740Tiled63Layout tiled{};
+         const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                                 (uint32_t)sampleCount, (uint32_t)layers, &tiled);
+@@ -34462,7 +34662,14 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+     const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+     if (isDepthStencil) {
+-        if (mips > 1 || is3D) return MTLSizeAndAlign{ 0, 4096u };
++        if (is3D) return MTLSizeAndAlign{ 0, 4096u };
++        if (mips > 1) {   // fuxi r411
++            NmV2LinearMipLayout ml{};
++            if (nm_v2_compute_tiled_depth_mip_layout(desc.width, desc.height, fmt, sampleCount, mips, slices, &ml))
++                return MTLSizeAndAlign{ (NSUInteger)ml.total_bo_bytes, 4096u };
++            nm_v2_log_nil_tex("heapTextureSizeAndAlign", "tiled63_depth_mips_unsupported", desc, fmt, 0);
++            return MTLSizeAndAlign{ 0, 4096u };
++        }
+         NmA740Tiled63Layout tiled{};
+         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 25e5407..b7b085a 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2158,6 +2158,39 @@ fn resource_create_view_impl(
+                     && view_size_bytes >= ls
+                     && (view_size_bytes % ls) == 0
+             });
++        // fuxi r411: levels of a 1x TILE6_3 depth pyramid (the caller lays it out; every level is 4 KiB aligned and tiled).
++        let tiled63_mip_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
++            && (parent_desc.pixel_format == PixelFormat::Depth32Float as u16
++                || parent_desc.pixel_format == PixelFormat::Depth16Unorm as u16
++                || parent_desc.pixel_format == PixelFormat::Stencil8 as u16)
++            && parent_samples == 1
++            && view_layout == parent_desc.layout
++            && view_blk == parent_blk
++            && width <= parent_desc.width
++            && height <= parent_desc.height
++            && (byte_offset & 4095) == 0
++            && metal_plan::compute_tiled63_layout(width, height, parent_desc.pixel_format, 1, 1).is_some_and(|t| {
++                let single = u64::from(stride_bytes) * u64::from(t.pixel_height_aligned);
++                // Smaller than the parent, or the parent itself is a pyramid (larger than its level 0).
++                (width < parent_desc.width || height < parent_desc.height || (byte_offset == 0 && parent_desc.gpu_addr.size_bytes > single))
++                    && stride_bytes >= t.pixel_pitch
++                    && stride_bytes <= parent_desc.stride_bytes
++                    && (stride_bytes % t.pitch_align_bytes) == 0
++                    && view_size_bytes >= single
++            });
++        // fuxi r412: the S8 pyramid that follows the D32F levels of a split Depth32Float_Stencil8 pyramid.
++        let split_stencil_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
++            && view_layout == parent_desc.layout
++            && parent_desc.pixel_format == PixelFormat::Depth32Float as u16
++            && pixel_format == PixelFormat::Stencil8 as u16
++            && parent_samples == 1
++            && width == parent_desc.width
++            && height == parent_desc.height
++            && byte_offset != 0
++            && (byte_offset & 4095) == 0
++            && byte_offset.checked_add(view_size_bytes) == Some(parent_desc.gpu_addr.size_bytes)
++            && metal_plan::compute_tiled63_layout(width, height, pixel_format, 1, 1)
++                .is_some_and(|t| t.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(t.layer_size));
+         let d32fs8_plane_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
+             && parent_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+             && (pixel_format == PixelFormat::Stencil8 as u16
+@@ -2175,7 +2208,7 @@ fn resource_create_view_impl(
+             )
+             .is_some_and(|p| p.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(p.layer_size));
+         if view_layout != parent_desc.layout
+-            || (!d32fs8_plane_ok
++            || (!d32fs8_plane_ok && !tiled63_mip_ok && !split_stencil_ok
+                 && ((!full_surface_ok && !tiled63_slice_ok)
+                     || width != parent_desc.width
+                     || height != parent_desc.height
+@@ -12760,6 +12793,51 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    // fuxi r412: Weather (VFX "DEPTH_MIPMAPPED"): Depth32Float_Stencil8, 4 levels, kept as a D32F pyramid + an S8 pyramid.
++    #[test]
++    fn fuxi_split_depth_stencil_pyramid_views() {
++        for (w0, h0) in [(16u32, 16u32), (603, 1311)] {
++            let mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++            let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).expect("mock backend"));
++            let pyramid = |fmt: u16| {
++                let (mut off, mut v, mut p0) = (0u64, Vec::new(), 0u32);
++                for l in 0..4u32 {
++                    let t = metal_plan::compute_tiled63_layout(w0 >> l, h0 >> l, fmt, 1, 1).unwrap();
++                    if l == 0 { p0 = t.pixel_pitch; }
++                    let pitch = (p0 >> l).next_multiple_of(t.pitch_align_bytes);
++                    let size = (u64::from(pitch) * u64::from(t.pixel_height_aligned)).next_multiple_of(4096);
++                    v.push((off, size, pitch, w0 >> l, h0 >> l));
++                    off += size;
++                }
++                (off, v)
++            };
++            let (d32, s8) = (PixelFormat::Depth32Float as u16, PixelFormat::Stencil8 as u16);
++            let ((ds, dl), (ss, sl)) = (pyramid(d32), pyramid(s8));
++            let tiled = ImageLayout::Tiled6_3 as u16;
++            let mut root = NmV2ResourceInfo::default();
++            assert_eq!(nm_v2_resource_alloc_with_layout(dev, ResourceKind::Texture2D as u16, ds + ss, 4096, d32, tiled, w0, h0, dl[0].2, 0, &mut root), NM_V2_OK);
++            let view = |p: &NmV2ResourceInfo, off: u64, size: u64, fmt: u16, w: u32, h: u32, pitch: u32| {
++                let mut v = NmV2ResourceInfo::default();
++                let rc = nm_v2_resource_create_view_with_layout(dev, p.token_id, p.token_generation, p.token_kind, p.token_flags,
++                    ResourceKind::TextureView as u16, tiled, off, size, fmt, w, h, pitch, &mut v);
++                (rc, v)
++            };
++            for &(off, size, pitch, w, h) in &dl {
++                let (rc, v) = view(&root, off, size, d32, w, h, pitch);
++                assert_eq!((rc, v.gpu_va), (NM_V2_OK, root.gpu_va + off));
++                assert_eq!(view(&root, off, ds - off, d32, w, h, pitch).0, NM_V2_OK);
++            }
++            let (rc, st) = view(&root, ds, ss, s8, w0, h0, sl[0].2);
++            assert_eq!(rc, NM_V2_OK);
++            for &(off, size, pitch, w, h) in &sl {
++                let (rc, v) = view(&st, off, size, s8, w, h, pitch);
++                assert_eq!((rc, v.gpu_va), (NM_V2_OK, root.gpu_va + ds + off));
++            }
++            assert_ne!(view(&root, 2048, dl[1].1, d32, dl[1].3, dl[1].4, dl[1].2).0, NM_V2_OK);
++            nm_v2_device_destroy(dev);
++        }
++    }
++
+     #[test]
+     fn stage_b_run9_followup_regressions() {
+         let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();

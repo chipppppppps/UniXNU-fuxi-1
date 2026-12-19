@@ -1,0 +1,57 @@
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1339,6 +1339,25 @@ mac_vnode_check_signature(struct vnode *vp, struct cs_blob *cs_blob,
+ 	    cs_flags, signer_type, flags, platform, &fatal_failure_desc, &fatal_failure_desc_len);
+ 	VFS_KERNEL_DEBUG_END1(43, vp);
+ 
++	if (error != 0 && cs_flags != NULL) {
++		char *fuxi_path = zalloc(ZV_NAMEI);
++		int fuxi_plen = MAXPATHLEN;
++		if (fuxi_path != NULL) {
++			if (vn_getpath(vp, fuxi_path, &fuxi_plen) == 0 &&
++			    (strncmp(fuxi_path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++			     strncmp(fuxi_path, "/var/containers/Bundle/Application/", 35) == 0)) {
++				*cs_flags = (*cs_flags | CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY) & ~CS_REQUIRE_LV;
++				if (signer_type != NULL) {
++					*signer_type = 0;
++				}
++				error = 0;
++				zfree(ZV_NAMEI, fuxi_path);
++				goto out;
++			}
++			zfree(ZV_NAMEI, fuxi_path);
++		}
++	}
++
+ 	if (fatal_failure_desc_len) {
+ 		// A fatal code signature validation failure occured, formulate a crash
+ 		// reason.
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3949,6 +3949,13 @@ csops_internal(
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+ 		if (!osent) {
++			int fuxi_erc = csblob_get_entitlements(blob, &start, &length);
++			if (fuxi_erc == 0 && start != NULL && length > 0) {
++				error = csops_copy_token(start, length, usize, uaddr);
++			} else {
++				printf("fuxi-csops: pid=%d CS_OPS_ENTITLEMENTS_BLOB !osent erc=%d start=%p len=%zu\n",
++				    proc_getpid(pt), fuxi_erc, start, length);
++			}
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;
+@@ -3984,6 +3984,10 @@ csops_internal(
+ 
+ 		error = csblob_get_der_entitlements(blob, (const CS_GenericBlob **)&start, &length);
+ 		if (error || start == NULL) {
++			if (csblob_os_entitlements_get(blob) == NULL) {
++				printf("fuxi-csops: pid=%d CS_OPS_DER_ENTITLEMENTS_BLOB err=%d start=%p len=%zu\n",
++				    proc_getpid(pt), error, start, length);
++			}
+ 			if (amfi && csblob_os_entitlements_get(blob)) {
+ 				void* osent = csblob_os_entitlements_get(blob);
+ 

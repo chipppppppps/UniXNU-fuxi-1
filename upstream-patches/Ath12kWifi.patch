@@ -1,0 +1,132 @@
+# Ath12kWifi: changes against https://github.com/UniXNU/Ath12kWifi.git @ b5c542ab11c9341020e7ce4a008fe51d8c6d308c
+# Local fuxi adaptations after the reviewed upstream integration.
+diff --git a/shim/include/lx_os.h b/shim/include/lx_os.h
+index 416ae3c..4d9ded7 100644
+--- a/shim/include/lx_os.h
++++ b/shim/include/lx_os.h
+@@ -149,7 +149,10 @@ void lx_idle(unsigned int ms);   /* nothing ready: let the clock advance and dev
+       if (cond) { _r = time_before(_now, _end) ? (long)(_end - _now) : 1; break; } \
+       if (time_after_eq(_now, _end)) { _r = 0; break; } \
+       if (!lx_pump()) lx_idle(1); \
+-    } _r; })
++    } \
++    { unsigned long _took = (unsigned long)lx_now_ms() - (_end - (unsigned long)(tmo_j)); \
++      if (_took >= 300) lx_log(4, "wifi-slow: wait %lu ms (r=%ld) at %s:%d", _took, _r, __FILE__, __LINE__); } \
++    _r; })
+ /* The condition may have side effects (a command is sent when it is evaluated): it is evaluated once per round, and never again after the wait ends. */
+ #define wait_event_timeout_once(w, cond, tmo_j) wait_event_timeout(w, cond, tmo_j)
+ #define wait_event(w, cond) ({ (void)(w); while (!(cond)) { if (!lx_pump()) lx_idle(1); } })
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+index 10ba493..057eba5 100644
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -473,7 +473,9 @@ static int m3_run(int enter) {
+ int nw_wifi_step(void) {
+   const int m3 = __atomic_exchange_n(&m3_request, 0, __ATOMIC_ACQ_REL);
+   if (m3) __atomic_store_n(&m3_state, m3_run(m3 == 1), __ATOMIC_RELEASE);
+-  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
++  static unsigned last_frames;
++  u64 t0 = lx_now_ms(); nw_wifi_control_poll(); u64 t1 = lx_now_ms(); lx_pump(); u64 t2 = lx_now_ms(); nw_mainline_run(); u64 t3 = lx_now_ms(); wmi_stuck();
++  if (t3 - t0 >= 300) lx_log(4, "wifi-slow: step control %llu pump %llu mainline %llu ms", (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1), (unsigned long long)(t3 - t2));
+   static u64 next_signal;
+   if (g_hw && lx_now_ms() >= next_signal) {
+     next_signal = lx_now_ms() + 1000;
+diff --git a/tools/apply-ath12k-patches.py b/tools/apply-ath12k-patches.py
+index 67bb306..2b7ee23 100644
+--- a/tools/apply-ath12k-patches.py
++++ b/tools/apply-ath12k-patches.py
+@@ -11,6 +11,7 @@ subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], che
+ records = []
+ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
+            ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
++           ("ath12k-no-11d-scan.patch", ["mac.c"]),
+            ("ath12k-dp-bank-profile-null.patch", ["dp.c"]),
+            ("ath12k-reg-ranges-per-radio.patch", ["core.h", "mac.c", "reg.c"]),
+            ("ath12k-bdf-fallback.patch", ["qmi.c"]),
+diff --git a/tools/patches/ath12k-fast-scan-no-11d.patch b/tools/patches/ath12k-fast-scan-no-11d.patch
+index 80e2bce..be6df73 100644
+--- a/tools/patches/ath12k-fast-scan-no-11d.patch
++++ b/tools/patches/ath12k-fast-scan-no-11d.patch
+@@ -23,16 +23,6 @@ Subject: [PATCH] wifi: ath12k: disable per-scan 11d stall, tune scan dwell, and
+  	    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+  	    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)
+  		ath12k_mac_11d_scan_start(ar, arvif->vdev_id);
+-@@ -10317,6 +10317,9 @@
+- 
+- 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+- 
+-+	/* Disabled: world regdb is preloaded and per-scan 11D offload
+-+	 * added a 4.88 s all-band stall to every scan. */
+-+	goto fin;
+- 	if (ar->regdom_set_by_user)
+- 		goto fin;
+- 
+ @@ -10615,7 +10618,7 @@
+  			goto err_peer_del;
+  		}
+diff --git a/tools/patches/ath12k-no-11d-scan.patch b/tools/patches/ath12k-no-11d-scan.patch
+new file mode 100644
+index 0000000..9bdbf35
+--- /dev/null
++++ b/tools/patches/ath12k-no-11d-scan.patch
+@@ -0,0 +1,14 @@
++--- a/mac.c	2026-12-09 22:58:50
+++++ b/mac.c	2026-12-09 22:58:50
++@@ -10082,6 +10082,11 @@
++ 
++ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
++ 
+++	/* fuxi/UniXNU: no 802.11d offload scans. They hold the scan engine, so host scans fail to start and joins time out,
+++	 * and every country they detect queues a channel-list update that waits up to 2 s for the scan in
+++	 * ath12k_regd_update_chan_list_work. */
+++	goto fin;
+++
++ 	if (ar->regdom_set_by_user)
++ 		goto fin;
++ 
+diff --git a/userspace/nw_supplicant_frontend.c b/userspace/nw_supplicant_frontend.c
+index cfdea7f..3fb22f3 100644
+--- a/userspace/nw_supplicant_frontend.c
++++ b/userspace/nw_supplicant_frontend.c
+@@ -4,6 +4,7 @@
+ #include <limits.h>
+ #include "config.h"
+ #include "wpa_supplicant_i.h"
++#include "bss.h"
+ #ifdef CONFIG_SAE
+ #include "common/sae.h"
+ #endif
+@@ -71,6 +72,19 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view
+     os_snprintf(text, sizeof(text), "SET_NETWORK %d bssid " MACSTR, id, MAC2STR(bssid));
+     if (command(supplicant, text, 0)) goto fail;
+   }
++  /* fuxi: one name, several access points (a mesh). Prefer the strongest one heard: the supplicant chose a far one (-76 dBm beside the
++   * near one at -36) and, pinned against roaming, stayed there. A hint, not a lock: a refused association still falls back. */
++  if (!bssid) {
++    struct wpa_bss *candidate, *best = NULL;
++    dl_list_for_each(candidate, &supplicant->bss, struct wpa_bss, list)
++      if (candidate->ssid_len == ssid_length && !os_memcmp(candidate->ssid, ssid, ssid_length) && (!best || candidate->level > best->level))
++        best = candidate;
++    if (best) {
++      os_snprintf(text, sizeof(text), "SET_NETWORK %d bssid_hint " MACSTR, id, MAC2STR(best->bssid));
++      if (!command(supplicant, text, 0)) wpa_printf(MSG_INFO, "fuxi: join hint " MACSTR " at %d dBm", MAC2STR(best->bssid), best->level);
++    }
++  }
++
+   const char *key_mgmt = "NONE";
+   if (password_length == 64 && !hex_pmk) {
+ #ifdef CONFIG_SAE
+@@ -145,6 +159,13 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
+               fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+     break;
+   case NW_CONTROL_SCAN_REQUEST: {
++    /* fuxi: a scan on a settled link must not roam. Its results led the supplicant to leave the joined access point for a
++     * stronger one of the same name; the new association never completed and the link stayed down. Pin the joined BSS. */
++    if (supplicant->wpa_state == WPA_COMPLETED && supplicant->current_ssid && !supplicant->current_ssid->bssid_set &&
++        !is_zero_ether_addr(supplicant->bssid)) {
++      os_memcpy(supplicant->current_ssid->bssid, supplicant->bssid, ETH_ALEN); supplicant->current_ssid->bssid_set = 1;
++      wpa_printf(MSG_INFO, "fuxi: pinned " MACSTR " against roaming", MAC2STR(supplicant->bssid));
++    }
+     size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
+     if (ssid && length && length <= 32) {
+       char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);

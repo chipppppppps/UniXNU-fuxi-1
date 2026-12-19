@@ -1,0 +1,258 @@
+name: package
+
+# Standard UniXNU packaging workflow (docs/porting/packaging.md).
+# The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
+# baked into the images, so the run's artifacts belong to one device alone: download
+# them, then delete the run. Run it in a fork of this repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["ios-27.0.1-24A446-v57ap"]
+        default: "ios-27.0.1-24A446-v57ap"
+      root_image:
+        description: "Also build the sparse unixnu partition root image (requires [userdata] bounds in board.toml)"
+        type: boolean
+        default: false
+      root_image_only:
+        description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-fuxi
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/UniXNU
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/uefi-fuxi
+          path: uefi-fuxi
+          submodules: recursive
+      - name: tools
+        run: |
+          if [ "${{ inputs.root_image_only }}" = "true" ]; then
+            brew install blacktop/tap/ipsw
+            for t in aea hdiutil ipsw; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+            done
+          else
+            brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup openssl@3 blacktop/tap/ipsw
+            {
+              echo "$HOME/.cargo/bin"
+              echo "/opt/homebrew/opt/llvm/bin"
+              echo "/opt/homebrew/opt/lld/bin"
+              echo "/opt/homebrew/opt/bison/bin"
+            } >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+            ok=1
+            for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                     mformat mcopy ipsw openssl glslangValidator bison cargo; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+            done
+            for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-as; do
+              [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+            done
+            [ -f /opt/homebrew/opt/openssl@3/include/openssl/evp.h ] || { echo "missing openssl@3 headers"; ok=0; }
+            [ "$ok" = 1 ]
+          fi
+      - name: platform seed
+        if: ${{ !inputs.root_image_only }}
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device in hex.' >&2
+            exit 1
+          fi
+      - name: fuxi gpu zap firmware
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FUXI_A740_ZAP_MBN_B64: ${{ secrets.FUXI_A740_ZAP_MBN_B64 }}
+        run: |
+          python3 UniXNU-fuxi/scripts/fetch-a740-zap.py "$RUNNER_TEMP/fuxi-gpu/a740_zap.mbn"
+      - name: fetch and trust bundle
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 ../UniXNU/unixnu fetch -D . --os "${{ inputs.os }}" > "$RUNNER_TEMP/fetch.txt" 2>&1 \
+            || { tail -40 "$RUNNER_TEMP/fetch.txt"; exit 1; }
+          if [ "${{ inputs.root_image_only }}" != "true" ]; then
+            static=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . StaticTrustCache | tail -n 1)
+            systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
+            python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
+          fi
+      - name: restore rust metal bridge cache
+        id: bridge-cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+      - name: gpu addon and owner trust
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 scripts/build-fuxi-gpu-addon.py \
+            --unixnu ../UniXNU \
+            --apple-trust "$RUNNER_TEMP/apple-trust.bundle" \
+            --output-addon "$RUNNER_TEMP/gpuaddon.bin" \
+            --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
+            --target ios27
+      - name: check rust metal bridge output
+        id: bridge-output
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a ] && \
+             [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: save rust metal bridge cache
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true' && steps.bridge-output.outputs.exists == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: ${{ steps.bridge-cache.outputs.cache-primary-key }}
+      - name: root policies
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ] || [ "${{ inputs.root_image_only }}" = "true" ]; then
+            extra+=(--build-tables --keep-dmg)
+          fi
+          python3 scripts/prepare-fuxi-root-policies.py \
+            --os "${{ inputs.os }}" \
+            --raw-dir "$RUNNER_TEMP/fuxi-raw" \
+            --update-profile \
+            "${extra[@]}"
+      - name: restore persistent data seed cache
+        id: data-seed-cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
+          key: fuxi-data-seed-${{ inputs.os }}-119gib-v1
+      - name: use the owner's existing persistent data seed
+        if: ${{ !inputs.root_image_only }}
+        run: |
+          data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
+          mkdir -p "$data_dir"
+          cp .ci/fuxi-data.dbr "$data_dir/fuxi-data.dbr"
+          sha256sum "$data_dir/fuxi-data.dbr"
+      - name: data seed
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
+          data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
+          python3 scripts/prepare-fuxi-data-seed.py \
+            --os "${{ inputs.os }}" \
+            --output "$data_dir/fuxi-data.dbr" \
+            --report "$data_dir/fuxi-data.json" \
+            --gib 119 \
+            --reuse \
+            --skip-setup \
+            --update-defconfig configs/fuxi_defconfig \
+            "${extra[@]}"
+      - name: save persistent data seed cache
+        if: ${{ !inputs.root_image_only && steps.data-seed-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
+          key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
+      - name: package
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          FUXI_A740_ZAP_MBN: ${{ runner.temp }}/fuxi-gpu/a740_zap.mbn
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-fuxi \
+            --edk2 ../uefi-fuxi/Mu_Basecore \
+            --owner-trust-cache "$RUNNER_TEMP/owner-trust.bundle" \
+            --gpu-addon "$RUNNER_TEMP/gpuaddon.bin" \
+            --data-ramdisk "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr"
+          cp "$RUNNER_TEMP/gpuaddon.json" "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/gpuaddon.json"
+      - name: root image
+        if: ${{ inputs.root_image || inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          shopt -s nullglob
+          objects=()
+          for table in ../UniXNU/out/fuxi/*/*/fuxi-root/*.vroot; do
+            objects+=(--object "$(basename "$table")=$table")
+          done
+          [ ${#objects[@]} -gt 0 ] || { echo 'no root tables found'; exit 1; }
+          python3 ../UniXNU/unixnu build userdata -D . --os "${{ inputs.os }}" "${objects[@]}"
+          # Free decrypted DMGs before converting raw root image to Android sparse format.
+          rm -f ../UniXNU/out/ipsw/*/*.dmg ../UniXNU/out/ipsw/*/*.dmg.aea
+          image=$(ls ../UniXNU/out/fuxi/*/*/userdata/userdata-root.img)
+          python3 scripts/make-sparse-root-image.py "$image" "${image%.img}-sparse.img"
+          rm -f "$image"
+      - name: root image artifact
+        if: ${{ inputs.root_image || inputs.root_image_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/userdata/userdata-root-sparse.img
+            UniXNU/out/fuxi/*/*/userdata/userdata-root.json
+      - name: failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/**/logs/*.log
+            UniXNU/out/**/build/sheng-source-storage/*
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+      - name: images
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/boot/boot.img
+            UniXNU/out/fuxi/*/*/payload/payload.img
+            UniXNU/out/fuxi/*/*/kernel/kernel.macho
+            UniXNU/out/fuxi/*/*/kernel/kernel.json
+            UniXNU/out/fuxi/*/*/kernel/kernel.map.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.dbr
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.json
+            UniXNU/out/fuxi/*/*/fuxi-root/policies/**
+            UniXNU/out/fuxi/*/*/gpuaddon.json
+            UniXNU/out/fuxi/*/*/package.manifest.json

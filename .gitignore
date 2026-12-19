@@ -1,0 +1,21 @@
+/local.toml
+/build/
+/out/
+/.cache/
+__pycache__/
+*.pyc
+.DS_Store
+*.so
+*.dylib
+*.a
+*.o
+*.img
+*.bundle
+*.ipsw
+*.apk
+*.apks
+*.fw
+*.mbn
+*.log
+# checked out by scripts/apply-upstream-patches.sh
+/drivers/QcomDwc3/

@@ -1,0 +1,269 @@
+schema_version = 2
+
+[board]
+example = false
+name = "fuxi"
+soc = "SM8550"
+soc_source = "sm8550"
+os_profile = "ios-27.0.1-24A446-v57ap"
+description = "Xiaomi 13 (fuxi) SM8550 bring-up"
+kit = "fuxi"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi"]
+
+[kernel]
+defconfig = "fuxi_defconfig"
+archives = [
+  "device:scripts/apply-fuxi-storage-source.py",
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  "device:scripts/fetch-sheng-dts.py",
+  "fetch-adreno-inputs.py",
+  "device:scripts/prepare-fuxi-gmu.py",
+  "device:scripts/prepare-fuxi-gpu-smmu.py",
+  "device:scripts/prepare-fuxi-gmu-votes.py",
+  "component:Adreno740",
+  "device:scripts/build-fuxi-adreno740-kits.py",
+  "device:scripts/build-fuxi-adreno740-accelerator.py",
+  "device:scripts/build-fuxi-usb-debug.py",
+  "device:scripts/build-fuxi-touch-hid-27.py",
+  "device:scripts/build-fuxi-legacy-display-27.py",
+]
+
+# The packaging script selects the defconfig of each OS profile from [package.defconfig].
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+
+[device_tree]
+source = "device:dts/fuxi.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+# Scripts that run before the firmware build, with UNIXNU_UEFI (the firmware checkout) and
+# UNIXNU_DEVICE (this repository) in the environment: fetch the official firmware archive, extract
+# the inputs, generate the package binaries, build the firmware device tree, check the memory map.
+# preflight = ["scripts/download-example-firmware.py", "scripts/extract-example-firmware.py --delete-archive", "scripts/check-example-firmware.py"]
+
+# The official fastboot archive the firmware inputs come from: downloaded with concurrent HTTP
+# ranges, streamed, only the named inputs retained, the archive itself deleted after extraction.
+# No extracted firmware lives in a repository.
+# ["firmware"."image"]
+# "url" = "https://cdn.example.com/vendor/device_images_1.0.0.tgz"
+# "sha256" = "0000000000000000000000000000000000000000000000000000000000000000"
+# "md5" = "00000000000000000000000000000000"
+# "bytes" = 0
+
+# Board UEFI configuration and paths.
+config = "fuxi"
+dsc = "Platforms/Xiaomi/fuxiPkg/fuxi.dsc"
+fd = "Build/fuxiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+patches = [
+  "Resources/MuPatches/AsmMacroLib.patch",
+  "Resources/MuPatches/Auth-Service.patch",
+  "Resources/MuPatches/Boot-Manager.patch",
+  "Resources/MuPatches/Timer.patch",
+  "Resources/MuPatches/Usb-Bus.patch",
+]
+darwinboot_patches = [
+  "patches/darwinboot/01-entry-poc-clean.patch",
+]
+packages = [
+  "{uefi}/Platforms/Xiaomi",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+]
+
+[bootimg]
+# Xiaomi 13 ABL preserves vendor_boot's ramdisk; place the FAT payload volume right after FD
+# inside the in-place Android v4 kernel image so FuxiPayloadRamDiskDxe mounts it for UniXNU.
+payload = "image"
+shim = "Platforms/Xiaomi/fuxiPkg/Tools/InPlace.S"
+
+[firmware.defines]
+DEVICE_MODEL = "0"
+FUXI_VENDOR_HW = "0"
+USE_CUSTOM_DISPLAY_DRIVER = "0"
+ENABLE_SECUREBOOT = "0"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+
+[payload]
+volume = "FUXIESP"
+size_mib = 192
+loader = "firmware"
+title = "UniXNU"
+panic_screen = true
+text_fixups = [
+  # fuxi round 61: VirtualAudio (24A446) fails the built-in speaker route with "HAL Speaker Protection is missing" because this board has
+  # no closed-loop speaker protection (no Thiele-Small data, no AOP). The check result's branch to the failure is removed in the three
+  # routing handlers: Playback (0x1460b4 tbz w19 -> nop), PlaybackAndRecord (0x10e6e4 tbnz x0,#32 -> b +0xc0), Broadcast (0x35ae74 tbz w0 -> nop).
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  # round 67: with the speaker on Device_Speaker_Aspen, VirtualAudio's own speaker-protection audit calls std::terminate when a VAD is
+  # routed to the speaker without protection (audiomxd crash loop, stuck Apple logo). Its branch to that path (0x173350 cbnz) is removed.
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
+  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() fix for new ShengAudio.driver:
+  "VirtualAudio,31caac,f80a0994,000080d2",
+  # round 62: with the check skipped, Playback then demands HAL-owned read-only volume (kHardwareOnlyReadOnly, the HAL speaker protection's
+  # volume mode) and throws a precondition failure; that comparison's branch to the throw (0x1464e0 b.ne) is removed too.
+  # merged from Mrioosts/UniXNU-fuxi (549ed16, f11809b): the keyboard's dictation availability notification loop
+  # (100% CPU / 1 GB on every keyboard open). UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]: tbnz -> b.
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  # -[UIDictationController init]: take Apple's !isDictationAvailable early return-nil path.
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  # -[UIDictationController postNotificationName:userInfo:]: return before re-entering the dock controller / search bar.
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+  # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
+  # (VA 0x18456f058, dyld_shared_cache_arm64e.01+0x416f058): change b.ne +0x44 (21020054) to
+  # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
+  # validation instead of raising CASecureIndicatorLayerInvalidName.
+  "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+]
+kernel_args = [
+  "debug=0x14e",
+  "use_contiguous_hint=0",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  "smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-self-ipi=1",
+  "armcpu-edge=1",
+  "edge-prime-cpu=7",
+  "jetsam-min-mb=256",
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "vermeer-root-partition=unixnu",
+  "data-persist=2",
+  "owner-staged-apps=1",
+  "-apfs_shared_datavolume",
+  "no-lc=1",
+  "owner-dataprotect=1",
+  "disable-watchdogd=1",
+  "lite=1",
+  "vm_compressor=2",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=3",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "vsync=120",
+  "vsync-fixed=1",
+  "ca-triple-buffer=1",
+  "ca-free-wakeup=1",
+  "offline-key-events=1",
+  "aks=1",
+  "aks-sls=3",
+  "gpu-power=9",
+  "gpu-owned-coherent=1",
+  "gpu-metal=1",
+  "fb-gpu=1",
+  "fb-bgra=1",
+  "dpu=2",
+  "dpu-scanout=2",
+  "gpu-dcvs=1",
+  "gpu-addon=1",
+  # "usb=1",
+  "qcom-usb-debug=1",
+  # "qcom-usb-ctl=1",
+  "fuxi-touch=4",
+  "offline-hid-input=1",
+  "offline-hid-home=1",
+  "buttons=1",
+  "backlight=1",
+  "wifi=5",
+  "touch-hid=1",
+  "thermal=1",
+  # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
+  "cpufreq=4",
+  "cpufreq-boost=1",
+  "bluetooth=1",
+  "audio=5",
+]
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+
+[package]
+# The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ios-27.0.1-24A446-v57ap" = "fuxi_defconfig"
+# A second OS profile of the same branch: only the values that differ, merged over the
+# board, with remove listing the dotted keys the board sets and this profile does not.
+# [os_overrides."ipados-26.5.2-23F84".kernel]
+# config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
+# [os_overrides."ipados-26.5.2-23F84"]
+# remove = ["payload.root_policies"]
+
+[payload.install]
+title = "Install and boot"
+confirm = "ERASE all iOS user data and install again?"
+confirm_titles = ["Erase Data, skip Hello, boot", "Erase Data, show Hello, boot"]
+confirm_args = ["data-reset=1", "data-reset=2"]
+
+[payload.adt]
+# Supply the board's identity seed through --unique-chip-id.
+unique_chip_id = "required"
+owned_memory_size = 0x200000000
+packed_data_ramdisk = true
+persistent_data = true
+
+[userdata]
+# Local change (256 GB fuxi, no "unixnu" partition): root image and persistent Data go to Android's userdata
+# partition (fastboot partition-size:userdata 0x3804BBB000, 4096-byte LBAs); first_lba from the 512 GB layout, only
+# the capacity is checked by the userdata step.
+first_lba = 3110976
+last_lba = 61850618
+lba_bytes = 4096
+
+[adt.chosen.u32]
+# SM8550 has no Apple CTRR.
+kernel-ctrr-to-be-enabled = 0
+
+[adt.defaults.u32]
+# No Apple PMGR hardware exists on SM8550: let AMFI skip PMGRAON BPR latch via
+# kern.hv_vmm_present rather than panicking with "AMFI: No PMGR?", keep CPU sleep
+# disabled while suspend is unimplemented, and raise desiredvnodes above xsmall's
+# 1024 clip (66560 caps wired vnodes at ~260 MiB on 8 GiB RAM while preventing vnode jetsam).
+vmm-present = 1
+sleep-disabled = 1
+"kern.maxvnodes" = 66560
+
+[adt.product.string]
+model = "V57AP"
+"artwork-display-gamut" = "sRGB"
+
+[adt.product.u32]
+"thin-bezel" = 1
+# merged from Mrioosts/UniXNU-fuxi (e27f9ab): lay out 1080x2400 @3x (360x800 pt) as the iPhone 375x812 pt (2436) geometry instead of
+# V57AP's 402x874 pt (2622), so the status bar, widgets and SpringBoard are not squeezed; scanout stays 1:1.
+"artwork-device-subtype" = 2436
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+"button-names" = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+"home-button-type" = 2

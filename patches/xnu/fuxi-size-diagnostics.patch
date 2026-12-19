@@ -1,0 +1,16 @@
+--- a/makedefs/MakeInc.rule
++++ b/makedefs/MakeInc.rule
+@@ -8,6 +8,13 @@
+ # to allow the Makefile in the source directory
+ # to augment the actions that will be performed.
+ #
++# fuxi 24A446: reduce DEVELOPMENT diagnostics to fit the retained kext layout.
++ifeq ($(CURRENT_KERNEL_CONFIG),DEVELOPMENT)
++FUXI_SMALL_OBJECTS := vm_parameter_validation_kern.o skmem_test.o kernel_tests.o vm_tests.o copyio_tests.o if_fake.o dtrace.o kern_stackshot.o
++$(foreach obj,$(FUXI_SMALL_OBJECTS),$(eval $(obj)_CFLAGS_ADD += -Oz))
++$(FUXI_SMALL_OBJECTS): $(SRCROOT)/makedefs/MakeInc.rule
++endif
++
+ include $(SRCROOT)/makedefs/MakeInc.color
+ 
+ #

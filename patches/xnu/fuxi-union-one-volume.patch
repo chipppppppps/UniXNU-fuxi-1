@@ -1,0 +1,247 @@
+Unify the SystemOS MNT_UNION mount and covered MNT_ROOTFS mount on "/" as one volume on iOS.
+
+Previously native-union-statfs-fsid.patch rewrote only vfs_get_statfs64's f_fsid for the upper
+SystemOS MNT_UNION mount to the covered lower rootfs's f_fsid. That left getfsstat() reporting
+two "/" mounts sharing the lower f_fsid and zero mounts with the upper SystemOS f_fsid, while
+stat("/") and getattrlist("/") returned the upper SystemOS f_fsid. CoreServicesInternal / CFURL
+then failed all volume property lookups and CFURLCreateFileReferenceURL on "file:///", causing
+DesktopServicesPriv's TGlobalNodes::BootNode() to return NULL and Files.app to SIGSEGV.
+
+Match macOS's macos-union-one-volume.patch design: report the covered lower MNT_ROOTFS volume as
+the upper MNT_UNION SystemOS volume across stat, statfs, getfsstat and getattrlist, omit the
+covered lower rootfs from getfsstat, keep MNT_UNION for libc opendir merging, and advertise
+MNT_ROOTFS on the reported union rootfs mount flags so NSURLVolumeIsRootFileSystemKey is YES.
+
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -13504,3 +13504,27 @@
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+ }
++
++/*
++ * fuxi round 593: Unify the SystemOS MNT_UNION volume and covered MNT_ROOTFS volume on "/".
++ */
++mount_t
++native_union_identity(mount_t mp)
++{
++	mount_t top = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++	if (mp != NULL && top != NULL && top != mp && (top->mnt_flag & MNT_UNION) &&
++	    top->mnt_vnodecovered != NULLVP && top->mnt_vnodecovered->v_mount == mp &&
++	    (mp->mnt_flag & MNT_ROOTFS)) {
++		return top;
++	}
++	return mp;
++}
++
++bool
++native_is_union_root(mount_t mp)
++{
++	return mp != NULL && (mp->mnt_flag & MNT_UNION) &&
++	       mp->mnt_vnodecovered != NULLVP && (mp->mnt_vnodecovered->v_flag & VROOT) &&
++	       mp->mnt_vnodecovered->v_mount != NULL &&
++	       (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS);
++}
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3749,6 +3749,9 @@
+  *	vfs_update_vfsstat:???
+  *	munge_statfs:EFAULT
+  */
++extern mount_t native_union_identity(mount_t mp);
++extern bool native_is_union_root(mount_t mp);
++
+ /* ARGSUSED */
+ int
+ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+@@ -3766,7 +3769,7 @@
+ 		return error;
+ 	}
+ 	vp = nd.ni_vp;
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	nameidone(&nd);
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+@@ -3795,7 +3798,7 @@
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out_vnode;
+@@ -3833,6 +3836,7 @@
+ 		fsid_t none = {{0}};
+ 		return none;
+ 	}
++	mp = native_union_identity(mp);
+ 	fsid_t fsid = mp->mnt_vfsstat.f_fsid;
+ 	if (strncmp(mp->mnt_vfsstat.f_fstypename, "bindfs", MFSNAMELEN) != 0) {
+ 		return fsid;
+@@ -3882,20 +3886,12 @@
+ 	sfs->f_files = vsfs->f_files;
+ 	sfs->f_ffree = vsfs->f_ffree;
+ 	sfs->f_fsid = native_reported_fsid(mp);
+-	/*
+-	 * The SystemOS volume is a union over the root volume, and an Apple device has their files on one system partition: BaseBoard's
+-	 * BSPathExistsOnSystemPartition compares this number for /System with the one for a daemon's executable. Report one number.
+-	 * macOS reports the root volume as the union instead (macos-union-one-volume.patch, native_union_identity).
+-	 */
+-#if !XNU_TARGET_OS_OSX
+-	if ((mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP && (mp->mnt_vnodecovered->v_flag & VROOT) &&
+-	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
+-		sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;
+-	}
+-#endif
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+ 	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	if (native_is_union_root(mp)) {
++		sfs->f_flags |= MNT_ROOTFS;
++	}
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -3931,7 +3928,7 @@
+ 		goto out;
+ 	}
+ 	vp = ndp->ni_vp;
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	nameidone(ndp);
+ 
+ #if CONFIG_MACF
+@@ -3989,7 +3986,7 @@
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out;
+@@ -4039,6 +4036,10 @@
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++	/* fuxi round 593: The root volume under the SystemOS union is reported as the union. */
++	if (native_union_identity(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4222,6 +4223,10 @@
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++	/* fuxi round 593: The root volume under the SystemOS union is reported as the union. */
++	if (native_union_identity(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+@@ -14719,6 +14724,9 @@
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+ 		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		if (native_is_union_root(mp)) {
++			sfs.f_flags |= MNT_ROOTFS;
++		}
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+@@ -14745,6 +14753,9 @@
+ 		bzero(&sfs, my_size);
+ 
+ 		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		if (native_is_union_root(mp)) {
++			sfs.f_flags |= MNT_ROOTFS;
++		}
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -110,6 +110,7 @@
+ 
+ #include <IOKit/IOBSD.h>
+ #include <libkern/section_keywords.h>
++extern mount_t native_union_identity(mount_t mp);
+ 
+ static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
+ static int vn_ioctl(struct fileproc *fp, u_long com, caddr_t data,
+@@ -1592,6 +1593,15 @@
+ 		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
++	/* fuxi round 593: A file of the root volume under the SystemOS union is on the union. */
++	if (native_union_identity(vp->v_mount) != vp->v_mount) {
++		dev_t root_dev = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		if (isstat64 != 0) {
++			sb64->st_dev = root_dev;
++		} else {
++			sb->st_dev = root_dev;
++		}
++	}
+ 	mode = va.va_mode;
+ 	switch (vp->v_type) {
+ 	case VREG:
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -60,6 +60,8 @@
+ #define ATTR_TIME_SIZE  -1
+ 
+ fsid_t native_reported_fsid(mount_t mp);   /* fuxi round 266 (vfs_syscalls.c): reported file system ID */
++extern mount_t native_union_identity(mount_t mp);
++extern bool native_is_union_root(mount_t mp);
+ 
+ static int readdirattr(vnode_t, struct fd_vn_data *, uio_t, struct attrlist *,
+     uint64_t, int *, int *, vfs_context_t ctx) __attribute__((noinline));
+@@ -1017,7 +1019,7 @@
+ 	vs.f_vol_name = NULL;
+ 	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
+ 	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
+-	mnt = vp->v_mount;
++	mnt = native_union_identity(vp->v_mount);
+ 
+ 	/* Check for invalid or dead mounts. */
+ 	if (!mnt || mnt == dead_mountp) {
+@@ -1583,7 +1585,11 @@
+ 		ab.actual.volattr |= ATTR_VOL_NAME;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
+-		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag);
++		uint32_t mflags = mnt->mnt_flag;
++		if (native_is_union_root(mnt)) {
++			mflags |= MNT_ROOTFS;
++		}
++		ATTR_PACK_CAST(&ab, uint32_t, mflags);
+ 		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {
+@@ -1770,6 +1776,10 @@
+ 		if (mp) { /* caller needs real devid */
+ 			{ uint32_t native_rd = (uint32_t)native_reported_fsid(mp).val[0]; ATTR_PACK4((*abp), native_rd); }
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
++		} else if (vp && native_union_identity(vp->v_mount) != vp->v_mount) {
++			uint32_t native_rd = (uint32_t)native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++			ATTR_PACK4((*abp), native_rd);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+@@ -1787,6 +1797,10 @@
+ 		if (mp) { /* caller needs real fsid */
+ 			{ fsid_t native_rf = native_reported_fsid(mp); ATTR_PACK8((*abp), native_rf); }
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
++		} else if (vp && native_union_identity(vp->v_mount) != vp->v_mount) {
++			fsid_t native_rf = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid;
++			ATTR_PACK8((*abp), native_rf);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;

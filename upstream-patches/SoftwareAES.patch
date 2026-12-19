@@ -1,0 +1,89 @@
+# SoftwareAES: changes against https://github.com/UniXNU/SoftwareAES.git @ e060206f9128b40569edf12b46991828fa4633d3 (merge-base with origin/main)
+# apply: git -C <checkout of e060206f9128b40569edf12b46991828fa4633d3> apply SoftwareAES.patch
+diff --git a/NativeAES.cpp b/NativeAES.cpp
+index d2cf23d..3a6d399 100644
+--- a/NativeAES.cpp
++++ b/NativeAES.cpp
+@@ -31,7 +31,7 @@ volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
+ // 2000), unknown to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from
+ // /chosen/unique-chip-id (NativeAESSoftwareKeysOnly = true). Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys
+ // stay unsupported and record native_aes_last_unsupported_selector.
+-enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };
++enum : uint32_t { kFirstUidKeySelector = 2000, kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };
+ static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";
+ static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";
+ static bool readUniqueChipId(uint64_t *chipOut)
+@@ -46,10 +46,10 @@ static bool readUniqueChipId(uint64_t *chipOut)
+   if (chipOut) *chipOut = chip;
+   return true;
+ }
+-static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData *out)
++static bool derivedDeviceKey(const char *label, size_t labelBytes, uint32_t bits, IOAESKeyData *out)
+ {
+   uint64_t chip = 0;
+-  if (!readUniqueChipId(&chip)) return false;
++  if (!readUniqueChipId(&chip) || (bits != 128 && bits != 192 && bits != 256)) return false;
+   unsigned char digest[SHA256_DIGEST_LENGTH];
+   SHA256_CTX context;
+   SHA256_Init(&context);
+@@ -57,8 +57,8 @@ static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData
+   SHA256_Update(&context, &chip, sizeof(chip));
+   SHA256_Final(digest, &context);
+   memset(out, 0, sizeof(*out));
+-  out->bits = 128;
+-  memcpy(out->bytes, digest, 16);
++  out->bits = bits;
++  memcpy(out->bytes, digest, bits / 8);
+   cc_clear(sizeof(digest), digest);
+   cc_clear(sizeof(context), &context);
+   cc_clear(sizeof(chip), &chip);
+@@ -76,7 +76,7 @@ public:
+   const char *getAlgorithmName() override { return "AES-CBC"; }
+   bool isKeySupported(unsigned selector) override {
+     if (selector == 0) return true;
+-    if (selector == kFairPlayLocalKeySelector || selector == kNonceEntangleSelector)
++    if (selector >= kFirstUidKeySelector)
+       return readUniqueChipId(nullptr);
+     return false;
+   }
+@@ -162,7 +162,7 @@ static bool knownAnswerTest(NativeAES *provider)
+     !provider->performAES(source, destination, 64, &publicIV, IOAESEncrypt, &key, 16, 32, callback, &completion) &&
+     destination->readBytes(32, output, 64) == 64 && !memcmp(output, expected, 64) &&
+     !memcmp(publicIV.bytes, expected + 48, 16) && completion.count == 1 && completion.status == 0;
+-  key.selector = 2001; // Original hardware-key selector, deliberately unsupported.
++  key.selector = 1001; // Original GID hardware-key selector (<2000), deliberately unsupported.
+   interface = interface && provider->performAES(source, destination, 64, &publicIV,
+     IOAESEncrypt, &key, 16, 32, callback, &completion) == kIOReturnUnsupported && completion.count == 1 &&
+     destination->readBytes(32, output, 64) == 64 && !memcmp(output, expected, 64) &&
+@@ -211,17 +211,28 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
+     ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
+   } derivedScrubber{&derived};
+   if (key->selector == kNonceEntangleSelector && key->bits == 128 &&
+-      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &derived)) {
++      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), 128, &derived)) {
+     __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
+     key = &derived;
+   } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&
+-             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &derived)) {
++             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), 128, &derived)) {
+     __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+     key = &derived;
++  } else if (key->selector >= kFirstUidKeySelector) {
++    char label[48];
++    int n = snprintf(label, sizeof(label), "UniXNU software AES key 0x%x", key->selector);
++    if (n > 0 && derivedDeviceKey(label, (size_t)n + 1, key->bits, &derived)) {
++      __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
++      key = &derived;
++    }
+   }
+   if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
+     if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
+-    __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
++    uint32_t unsup = __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED) + 1;
++    if (unsup <= 32) {
++      IOLog("[fuxi-aes] unsupported key selector=0x%x bits=%u op=%u bytes=%llu (#%u)\n",
++            key->selector, key->bits, (unsigned)operation, bytes, unsup);
++    }
+     return kIOReturnUnsupported;
+   }
+   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||

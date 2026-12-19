@@ -1,0 +1,151 @@
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -52,6 +52,22 @@
+ static bool gRootDiagnosticEnabled;
+ static void rootDiagnosticFailure (const char *reason);
+ 
++// RootLayout.h reads this before the first block. "userdata" is sheng's layout, where the
++// root image was flashed over the whole userdata partition; this board keeps Android's
++// userdata and stores the root image in its own GPT partition, so the name is selected by
++// the boot argument vermeer-root-partition at start time. The default keeps sheng working.
++//
++// The definition lives in the unnamed namespace, not at global scope, because
++// NativeUfs.cpp includes RootLayout.h inside the parser's anonymous namespace, so the
++// extern declaration there names (anonymous namespace)::gRootPartitionName. A definition
++// at global scope would create a second variable and the first use would report
++// "reference to 'gRootPartitionName' is ambiguous". Every anonymous-namespace block in
++// this file is the same unnamed namespace, so one brace pair here defines the entity the
++// header declares and both startRoot and findRootLayout see one variable.
++namespace {
++const char *gRootPartitionName = "userdata";
++}
++
+ extern "C" {
+ // Optional passive observer; absent in ordinary builds. It may run while a
+ // window lock is held, so its contract forbids blocking or transport access.
+@@ -70,6 +86,14 @@
+ // Root start: 1 entered, 2 host up, 3 layout found; the last soft-failure reason (a static string), for the boot page.
+ volatile uint32_t native_ufs_root_step = 0;
+ const char *volatile native_ufs_root_failure = nullptr;
++// A formatted snapshot of gRootDiagnostic for the boot page. SourceStorage's panic calls this
++// so a failed start names the exact stage, window and policy verdict, not just the root step:
++// the first window-preparation failure on this board reached the screen as "root step 3: root
++// window preparation failed" with the deciding detail - which policy check refused - lost.
++int native_ufs_root_diagnostics (char *buffer, size_t capacity, const char *reason)
++{
++  return formatUfsRootDiagnostics (buffer, capacity, gRootDiagnostic, reason);
++}
+ volatile uint32_t native_ufs_cap = 0;
+ volatile uint32_t native_ufs_version = 0;
+ volatile uint32_t native_ufs_hcs = 0;
+@@ -3515,6 +3539,23 @@
+ bool NativeUfs::startRoot (IOService *provider)
+ {
+   const char *why = "";
++  // vermeer: the root image lives in its own GPT partition, selected by name. sheng's
++  // layout keeps it in "userdata", which is also the default here, so a board that does
++  // not pass the argument behaves exactly as before. The copy is a static buffer because
++  // the boot argument storage is not guaranteed to outlive this call, and an allocation
++  // here could fail and leave the parser holding a null name.
++  {
++    static char partitionName[32];
++    char name[32] = {};
++    if (PE_parse_boot_argn ("vermeer-root-partition", name, sizeof (name)) && name[0]) {
++      for (unsigned i = 0; i < sizeof (partitionName); i++) {
++        partitionName[i] = name[i];
++      }
++      partitionName[sizeof (partitionName) - 1] = 0;
++      gRootPartitionName = partitionName;
++      IOLog ("NativeUfs: root partition is \"%s\"\n", partitionName);
++    }
++  }
+   native_ufs_root_step = 1;
+   if (!hostBringUp (&why)) {
+     rootDiagnosticFailure (why);
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -2,6 +2,14 @@
+ #pragma once
+ // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
++
++// The partition that carries the root image. sheng hardcoded "userdata" because on that
++// tablet userdata is the whole remaining disk, and the root image was flashed over it.
++// This board keeps Android's userdata untouched and stores the root image in a separate
++// GPT partition, so the name has to be a runtime value. NativeUfs.cpp defines it from the
++// boot argument vermeer-root-partition, defaulting to "userdata" so sheng is unchanged.
++extern const char *gRootPartitionName;
++
+ struct RootWindow {
+   char name[32];
+   uint64_t offset;   // bytes from the start of the userdata partition
+@@ -105,7 +113,15 @@
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  // vermeer: the partition that carries the root image is a board property, not a
++  // constant. sheng keeps its root in the partition named "userdata" because that
++  // partition is the whole remaining disk there; this board keeps Android's
++  // userdata intact and puts the root image in a separate partition instead, so
++  // the name cannot be compiled in. gRootPartitionName is set before the first
++  // read and defaults to "userdata", which keeps sheng's behaviour unchanged.
++  const char *wanted = gRootPartitionName;
++  size_t wantedLen = 0;
++  while (wanted[wantedLen] && wantedLen <= 31) wantedLen++;
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -122,12 +138,16 @@
+         return false;
+       }
+     }
+-    bool match = true;
+-    for (unsigned c = 0; c < sizeof (wanted); c++) {
++    bool match = wantedLen > 0 && wantedLen <= 31;
++    for (unsigned c = 0; match && c < wantedLen; c++) {
+       if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+         match = false;
+-        break;
+-      }
++      }
++    }
++    // The name field is NUL terminated: the character right after the name must be NUL too,
++    // so a short name does not match a longer partition that merely starts with it.
++    if (match && entry[56 + 2 * wantedLen] != 0) {
++      match = false;
+     }
+     if (match) {
+       if (found) {
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -25,6 +25,7 @@
+   return 0;
+ }
+ #include "../RootLayout.h"
++const char *gRootPartitionName = "userdata";
+ static void put32(uint8_t *p,uint32_t v) { for(unsigned i=0;i<4;++i)p[i]=uint8_t(v>>(i*8)); }
+ static void put64(uint8_t *p,uint64_t v) { for(unsigned i=0;i<8;++i)p[i]=uint8_t(v>>(i*8)); }
+ static void checksums() {
+@@ -34,7 +35,7 @@
+ }
+ static void fixture() {
+   memset(header,0,sizeof(header)); memset(entries,0,sizeof(entries)); memset(manifest,0,sizeof(manifest));
+-  reads=0; failRead=false; userdata=8;
++  reads=0; failRead=false; userdata=8; gRootPartitionName="userdata";
+   memcpy(header,"EFI PART",8); put32(header+8,0x10000);put32(header+12,92);
+   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
+   put64(header+72,2);put32(header+80,32);put32(header+84,128);
+@@ -56,6 +57,12 @@
+ int main(int argc,char **argv) {
+   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
+   expect([]{},true,0);
++  // The fuxi root partition must be selected by its complete GPT name.
++  expect([]{gRootPartitionName="unixnu";},false,0);
++  expect([]{gRootPartitionName="unixnu";memset(entries+56,0,72);for(unsigned i=0;i<6;++i)entries[56+2*i]="unixnu"[i];},true,0);
++  expect([]{gRootPartitionName="user";},false,0);
++  expect([]{gRootPartitionName="";},false,0);
++
+   expect([]{header[16]^=1;},false,0,false);
+   expect([]{entries[16]^=1;},false,0,false);
+   expect([]{put32(header+12,4097);},false,0);

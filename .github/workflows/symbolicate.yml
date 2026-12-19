@@ -1,0 +1,123 @@
+name: symbolicate
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile"
+        type: choice
+        options: ["ios-27.0.1-24A446-v57ap"]
+        default: "ios-27.0.1-24A446-v57ap"
+
+permissions:
+  contents: read
+
+jobs:
+  symbolicate:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-fuxi
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/UniXNU
+          path: UniXNU
+      - name: tools
+        run: |
+          brew install blacktop/tap/ipsw
+      - name: locate CASecureIndicatorLayer file offset and init block
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import plistlib, re, struct, subprocess, sys, tempfile
+          from pathlib import Path
+
+          root = Path.cwd()
+          unixnu = (root / '../UniXNU').resolve()
+          sys.path.insert(0, str(unixnu / 'scripts'))
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+
+          cli = cli_parser().parse_args(['build', 'kernel', '--os', 'ios-27.0.1-24A446-v57ap', '-D', str(root)])
+          ctx = Context(cli)
+          src = Ipsw(ctx)
+          dmg = src.disk_image('Cryptex1,SystemOS')
+          aea = dmg.with_suffix(dmg.suffix + '.aea')
+          if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+              aea.unlink()
+
+          with tempfile.TemporaryDirectory(prefix='fuxi-off-') as td:
+              td = Path(td)
+              mp = td / 'sysos'
+              mp.mkdir()
+              att = plistlib.loads(subprocess.check_output([
+                  'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
+                  '-mountpoint', str(mp), '-plist', str(dmg),
+              ]))
+              dev = next((e['dev-entry'] for e in att['system-entities'] if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))), att['system-entities'][0]['dev-entry'])
+              try:
+                  dsc_dir = mp / 'System/Library/Caches/com.apple.dyld'
+                  if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
+                      dsc_dir = next(mp.rglob('dyld_shared_cache_arm64e')).parent
+
+                  target_va = 0x18456f058
+                  expected_insn = bytes.fromhex('21020054') # b.ne +0x44 (0x54000221)
+
+                  # Check mapping tables of every subcache file to map target_va -> (filename, file_offset)
+                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
+                      if f.suffix == '.symbols':
+                          continue
+                      with open(f, 'rb') as fp:
+                          hdr = fp.read(64)
+                          if not hdr.startswith(b'dyld_v1'):
+                              continue
+                          mapping_off, mapping_cnt = struct.unpack_from('<II', hdr, 16)
+                          fp.seek(mapping_off)
+                          for _ in range(mapping_cnt):
+                              addr, size, file_off, max_prot, init_prot = struct.unpack('<QQQII', fp.read(32))
+                              if addr <= target_va < addr + size:
+                                  foff = file_off + (target_va - addr)
+                                  fp.seek(foff - 8)
+                                  around = fp.read(20)
+                                  match = around[8:12] == expected_insn
+                                  print(f'HIT: file={f.name} file_offset={hex(foff)} bytes@+0={around[8:12].hex()} match={match} around={around.hex()}', flush=True)
+                                  print(f'FIXUP_ENTRY: {f.name},{foff:x},21020054,11000014', flush=True)
+
+                  # Also inspect block at 0x1e9009318 (what initializes [0x1e3fd9278])
+                  block_va = 0x1e9009318
+                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
+                      if f.suffix == '.symbols':
+                          continue
+                      with open(f, 'rb') as fp:
+                          hdr = fp.read(64)
+                          if not hdr.startswith(b'dyld_v1'):
+                              continue
+                          mapping_off, mapping_cnt = struct.unpack_from('<II', hdr, 16)
+                          fp.seek(mapping_off)
+                          for _ in range(mapping_cnt):
+                              addr, size, file_off, max_prot, init_prot = struct.unpack('<QQQII', fp.read(32))
+                              if addr <= block_va < addr + size:
+                                  foff = file_off + (block_va - addr)
+                                  fp.seek(foff)
+                                  blk = fp.read(32)
+                                  isa, flags, res, invoke = struct.unpack('<QIIQ', blk[:24])
+                                  invoke_va = invoke & 0x0000000fffffffff
+                                  print(f'BLOCK @ {hex(block_va)} in {f.name}: raw_invoke={hex(invoke)} stripped={hex(invoke_va)}', flush=True)
+
+                  # Extract QuartzCore and disassemble the block invoke + indicator_id_from_name
+                  out_dir = td / 'extracted'
+                  out_dir.mkdir()
+                  subprocess.run(['ipsw', 'dyld', 'extract', str(dsc_dir / 'dyld_shared_cache_arm64e'), 'QuartzCore', '--output', str(out_dir)], check=True)
+                  qc = next(out_dir.rglob('QuartzCore'))
+                  nm = subprocess.run(['xcrun', 'nm', '-n', str(qc)], text=True, capture_output=True).stdout
+                  for line in nm.splitlines():
+                      if any(k in line for k in ('indicator_id_from_name', 'CASecureIndicatorLayer', 'secure_indicator', 'privacy_indicator')):
+                          print('SYM:', line)
+                  p = subprocess.run(['xcrun', 'objdump', '--disassemble', '--start-address=0x18456fe48', '--stop-address=0x184570050', str(qc)], text=True, capture_output=True)
+                  print('\n=== indicator_id_from_name ===\n' + p.stdout[:6000], flush=True)
+              finally:
+                  subprocess.run(['hdiutil', 'detach', dev], capture_output=True)
+          PY

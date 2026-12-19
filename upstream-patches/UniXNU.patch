@@ -1,0 +1,365 @@
+# UniXNU: changes against https://github.com/Kerfand/UniXNU.git @ d66ba90aa0c596e52a6e7435b9075753f29d3bf7 (merge-base with origin/main)
+# apply: git -C <checkout of d66ba90aa0c596e52a6e7435b9075753f29d3bf7> apply UniXNU.patch
+diff --git a/.github/fuxi/fileset-fuxi-24A446-symbols.json b/.github/fuxi/fileset-fuxi-24A446-symbols.json
+index 4470f31..a905b18 100644
+--- a/.github/fuxi/fileset-fuxi-24A446-symbols.json
++++ b/.github/fuxi/fileset-fuxi-24A446-symbols.json
+@@ -2199,6 +2199,27 @@
+       },
+       "review_run": "fuxi-v57ap-launchd-stubs",
+       "evidence": "56 B immediately after _pmap_claim_reserved_ppl_page; panic format for unsupported PPL page free."
++    },
++    {
++      "original": "0xfffffe000b12c0bc",
++      "original_size": 16,
++      "original_sha256": "93e2981462c2821d47fbfaff18e8793719c582e5b2f73601bf22ba9476eddf88",
++      "native_symbol": "_mbuf_data",
++      "evidence": "Returns m_data at +0x10, matching native _mbuf_data. AppleUSBDeviceMux reads each segment header through it."
++    },
++    {
++      "original": "0xfffffe000b12c15c",
++      "original_size": 48,
++      "original_sha256": "5487a428059967eb73ab77fef42a7d891f13c33f388e803d39e313fe761c2ecb",
++      "native_symbol": "_mbuf_datastart",
++      "evidence": "Returns M_EXT buffer start at +0x20 or inline packet data at +0xe0, matching native _mbuf_datastart. AppleUSBDeviceMux pairs it with mbuf_maxlen for USB reads."
++    },
++    {
++      "original": "0xfffffe000b12c18c",
++      "original_size": 104,
++      "original_sha256": "285c9b9309942b3c4735e49887e8763b8621a032c6359ba78ac586e4dcb03b86",
++      "native_symbol": "_mbuf_setdata",
++      "evidence": "(mbuf, data, len): validates data/len against buffer bounds and stores m_data and m_len, matching native _mbuf_setdata. Called by AppleUSBDeviceMux."
+     }
+   ],
+   "data": [
+diff --git a/components.toml b/components.toml
+index 3a04551..5d9b8f8 100644
+--- a/components.toml
++++ b/components.toml
+@@ -83,7 +83,7 @@ kind = "driver"
+ function = "A740 kernel GPU driver"
+ scope = "gpu"
+ repository = "https://github.com/UniXNU/Adreno740.git"
+-revision = "a8a41de8c65c903887083ad7e02ef2b69ab8cbde"
++revision = "fabdf173f4de125f4e5d09c961539658694e95f6"
+ path = "drivers/Adreno740"
+ hardware = ["Adreno 740", "SM8550"]
+ os_abi = ["ipados-17.7.11-21H461"]
+diff --git a/docs/drivers/adreno740.md b/docs/drivers/adreno740.md
+index a44728c..aa56db6 100644
+--- a/docs/drivers/adreno740.md
++++ b/docs/drivers/adreno740.md
+@@ -23,7 +23,16 @@ The task's GPU role selects its foreground or background request. Ring 0 takes p
+ 
+ Each ring tracks its queued context and page table. The CP records the executed table after `CP_SMMU_TABLE_UPDATE`, and preemption restores that snapshot. Context switching saves GMEM, runs the performance-counter SRAM postamble and holds the GMU keepalive vote until the incoming WPTR is restored. Read pointers come from each ring's own shadow. Active jobs retain their ring identity when the fence-history table wraps.
+ 
+-The reference enables mode 2 with `gpu-preempt=2`. Mode 1 sends only low/background requests to ring 1; mode 0 uses one ring. CPU-only page-table switching also uses ring 0. The switch watchdog is 1 s. A failed switch disables further preemption and recovery replays pending work on ring 0; diagnostics retain the failure.
++The reference enables mode 2 with `gpu-preempt=2`. Mode 1 sends only low/background requests to ring 1; mode 0 uses one ring. CPU-only page-table switching also uses ring 0. The switch watchdog is 1 s. A failed switch disables further preemption and recovery replays pending work on ring 0; diagnostics retain the failure. `gpu-preempt-min-slice-us` (default `1200`, range `0..4000`) sets the minimum ring 1 execution slice in microseconds when ring 0 has no queued work.
++
++## Client import coherence and cache maintenance
++
++- **Opt-in WB-IS RW coherent imports**: When `gpu-import-rw-coherent=1` (default), non-compositor clients can opt into write-back inner-shareable RW imports (`NativeAdrenoParamsImportRwCoherent = 128`) for eligible surfaces, excluding compositor scanout and `ownerUncached` pages.
++- **Verified WC import probing**: `BoMap` accepts `NativeAdrenoMapFlagRequireUncached = 1` (`NativeAdrenoParamsImportUncachedProbe = 256`) and succeeds only when the imported pages are verified `ownerUncached`, allowing userspace to skip redundant submit-time `dc cvac`.
++- **Two-phase unlocked completion retirement**: Completion-side `dc civac` executes after releasing the global submit lock while blocking concurrent submissions for cross-VM alias safety and preserving per-ring retirement order.
++- **Submit cache skipping and scheduler hook**: `gpu-impw-seed-skip` defaults to `2` (skipping eligible read and write submit cleans when `cpu_tag` and page ranges match while keeping completion maintenance). `NativeAdrenoPublish.cpp` exports `native_adreno_submit_count()` and calls the weak-imported `sheng_sched_note_gpu_client_thread()` hook on non-compositor submissions.
++
++See [Boot arguments](/xnu/boot-arguments#gpu-driver-arguments) for the full list of kernel switches and rollback values.
+ 
+ Scheduling recovery replays every unfinished job from the oldest fence. A captured SMMU fault selects guilty-job recovery and records the fault before reset. Each failed switch contributes one timeout. GPU trace event 70 records the recovery fence, completed prefix, replay count, policy flags and SMMU registers.
+ 
+diff --git a/docs/xnu/boot-arguments.md b/docs/xnu/boot-arguments.md
+index 8c193df..207dfed 100644
+--- a/docs/xnu/boot-arguments.md
++++ b/docs/xnu/boot-arguments.md
+@@ -90,6 +90,64 @@ Use `amfi_get_out_of_my_way=1` only in a diagnostic boot. It changes the securit
+ 
+ The list above includes board specific arguments. Check the device page and the board file for the set a device uses.
+ 
++## GPU driver arguments (Adreno740) {#gpu-driver-arguments}
++
++These kernel arguments are parsed by `Adreno740` and take effect on the next boot. See [Adreno740](/drivers/adreno740) for cache maintenance and ring scheduling behavior.
++
++| Argument | Default | Rollback / Disable | Parse site | Purpose |
++| --- | --- | --- | --- | --- |
++| `gpu-preempt=0..2` | `0` (board may pass `2`) | `0` | `NativeAdrenoSubmit.cpp` | Selects ring preemption mode: `0` uses one ring, `1` routes low/background to ring 1, `2` routes normal and lower priorities to ring 1 |
++| `gpu-preempt-min-slice-us=<n>` | `1200` (range `0..4000`) | `0` | `NativeAdrenoSubmit.cpp` | Sets the minimum ring 1 execution slice in microseconds when ring 0 has no queued work; `0` restores immediate ring 0 preemption |
++| `gpu-impw-seed-skip=0..2` | `2` (invalid values fall back to `2`) | `1` or `0` | `NativeAdrenoVm.cpp` | Controls submit-time CPU cache clean skipping for imported surfaces with matching `cpu_tag` and page coverage (`WorkComplete` `dc civac` is always kept): `0` disables, `1` skips eligible read-only imports, `2` extends skipping to eligible write imports |
++| `gpu-import-rw-coherent=0\|1` | `1` (enabled) | `0` | `NativeAdrenoUserClient.cpp` | Allows non-compositor clients to opt into WB-IS coherent RW imports when individual surfaces pass eligibility checks (compositor scanout and `ownerUncached` surfaces are excluded) |
++| `gpu-maint-scoped=0\|1` | `1` (enabled) | `0` | `NativeAdrenoVm.cpp` | Scopes imported-surface cache maintenance to the submitted manifest; `0` falls back to full-table maintenance |
++| `gpu-maint-all=0\|1` | `0` (disabled) | `0` | `NativeAdrenoVm.cpp` | Forces full-table cache maintenance and disables both `gpu-maint-scoped` and `gpu-impw-seed-skip` |
++| `gpu-status-page=0\|1` | `1` (enabled) | `0` | `NativeAdrenoUserClient.cpp` | Exposes the read-only shared fence status page; `0` falls back to `GetStatus` traps |
++| `gpu-fence-wake=0\|1` | `1` (enabled) | `0` | `NativeAdrenoSubmit.cpp` | Wakes fence waiters from the GPU completion interrupt; `0` uses timed polling |
++| `gpu-pool=0\|1` | `1` (enabled) | `0` | `NativeAdrenoMemory.cpp` | Enables kernel GPU memory pool reuse; `0` disables pool reuse |
++
++## Heterogeneous CPU scheduling arguments (SM8550) {#cpu-scheduling-arguments}
++
++These arguments are parsed by the SM8550 board scheduler patch (`patches/xnu-12377/sheng-edge-prime-cpu.patch`) and `CpuFreqProbe.cpp`. All rules yield to real-time threads (`sched_pri >= BASEPRI_RTQUEUES`) and only apply active-render isolation while a GPU render lease (250 ms) is active.
++
++| Argument | Default | Rollback / Disable | Parse site | Purpose |
++| --- | --- | --- | --- | --- |
++| `edge-prime-cpu=<cpu>` | `7` | `-1` | `sheng-edge-prime-cpu.patch` | Reserves the prime CPU (CPU 7, Cortex-X3) for active GPU render threads via its private `bound_runq` and steers `WindowServer` onto A715 cores (CPU 3, 4) during active rendering |
++| `edge-gpu-render-boost=0\|1` | `1` (enabled) | `0` | `sheng-edge-prime-cpu.patch` | Enables the 250 ms GPU render lease, prime CPU reservation, and `DF`/`FG` interactivity floor for active GPU render threads |
++| `edge-ep-bg-keep=0\|1` | `1` (enabled) | `0` | `sheng-edge-prime-cpu.patch` | Keeps E-preferred `UT` and `BG` threads on A510 cores instead of migrating onto Gold cores while a GPU render lease is active |
++| `edge-gold-spill-e=0\|1` | `1` (enabled) | `0` | `sheng-edge-prime-cpu.patch` | Allows ordinary (`role == 0`) threads to overflow from saturated Gold cores onto idle A510 cores when Gold core derecommendation is active |
++| `edge-gold-lmh-shed=0..3` | `1` (values above `3` clamp to `3`) | `0` | `CpuFreqProbe.cpp`, `ThermalPolicy.h` | Derecommends A710 Gold cores under active GPU framing when prime CPU busy ratio is at least 50% and either prime LMh clipping or at least 3 hot Gold cores occur: `0` disables (`0xFF`), `1` parks CPU 6 (`0xBF`), `2` parks CPU 5 and 6 (`0x9F`), `3` adapts between `0xBF` and `0x9F`; restores `0xFF` immediately at thermal pressure level 3 or above |
++| `edge-pe-spill=0\|1` | `0` (disabled) | `0` | `zzzzzzzzzzz-sheng-edge-matrix.patch` | Enables Edge P/E cluster spill scheduling in the two-cluster scheduler matrix |
++
++## CPU and GPU DVFS and thermal arguments (SM8550) {#dvfs-thermal-arguments}
++
++On SM8550-AB, `GpuPowerProbe.cpp` maps valid GPU OPP levels `1..8` to `220, 295, 348, 401, 475, 550, 615, 680 MHz`.
++
++| Argument | Default | Rollback / Disable | Parse site | Purpose |
++| --- | --- | --- | --- | --- |
++| `cpufreq-thermal-legacy=0\|1` | `0` (disabled) | `1` | `CpuFreqProbe.cpp` | Switches from per-domain thermal curves back to the legacy `over_any` 75% / 50% cap path and disables the new domain shedding and Gold core parking logic |
++| `cpufreq-e-shed=0\|1` | `1` (enabled) | `0` | `CpuFreqProbe.cpp` | Enables E-first thermal shedding (never below `768 MHz`) and `d0` efficiency-knee framing caps (`1344`, `1017.6`, `902.4 MHz`) when prime CPU busy ratio is at least 50% during framing or Gold shedding |
++| `cpufreq-prime-frame-pct=<0..100>` | `100` | `60` | `CpuFreqProbe.cpp` | Sets the non-turbo floor percentage for the prime domain (`d2`) during active GPU framing |
++| `cpufreq-d1-lmh-cap=<mhz>` | Omitted (`2323200 kHz`) | `0` | `CpuFreqProbe.cpp` | Sets the cooperative `d1` anti-overvoltage cap (`2323.2`, `2188.8`, `2054.4 MHz`) protecting prime `d2` on shared `VDD_APC1` when `d2` busy ratio is at least 50% (explicit non-zero values clamp to `2188..2803` MHz; `0` disables) |
++| `cpufreq-d2-shed-turbo=0\|1` | `0` (disabled) | `0` | `CpuFreqProbe.cpp` | Opt-in toggle allowing `d2` `3187.2 MHz` turbo votes when Gold core parking is active and `d2` is unclipped |
++| `gpu-dcvs-min=<1..8>` | `3` (`348 MHz`) | Explicit level (for example `8` for `680 MHz`) | `GpuPowerProbe.cpp` | Sets the minimum GPU OPP level, bounded by active thermal ceilings |
++| `gpu-dcvs-active-min=<1..8>` | `3` (`348 MHz`) | `6` (`550 MHz`) | `GpuPowerProbe.cpp` | Sets the minimum GPU OPP level during active workloads (effective floor is `max(floor, activeMin)`) |
++| `gpu-dcvs-display-top=0\|1` | `0` (disabled) | `1` | `GpuPowerProbe.cpp` | When `1`, votes top clock (`680 MHz`) whenever recent GPU busy ratio is at least 3% and display activity age is within 250 ms |
++| `gpu-dcvs-thermal=0\|1` | `1` (enabled) | `0` | `GpuPowerProbe.cpp` | Enables progressive GPU thermal ceilings (`88`, `92`, `96 C` with `2 C` hysteresis mapping to levels 7, 6, 4 plus `TRAPPING` level 4), enforced after floor, touch, and wake votes (`SLEEPING` level 1 remains enforced even when `0`) |
++| `gpu-dcvs-span=<1..8>` | `3` (nominal 16 ms per window) | `1` | `GpuPowerProbe.cpp` | Sets the number of sampling windows summed for GPU busy estimation and frequency stepping |
++
++## NativeMetal process environment variables {#nativemetal-env-vars}
++
++These environment variables are read per process by `UniXNU/NativeMetal` and cached on first initialization.
++
++| Environment variable | Default | Override / Rollback | Parse site | Purpose |
++| --- | --- | --- | --- | --- |
++| `NM_V2_COHERENT_CLIENT_IOSURFACE` | Enabled (non-compositor) | Set to `0`, `false`, `FALSE`, `off`, or `OFF` to disable | `rust/backend-xnu-adreno/src/lib.rs` | Requests WB-IS coherent RW imports for external client IOSurfaces when the kernel reports `IMPORT_RW_COHERENT` (always disabled for `WindowServer` and `backboardd`) |
++| `NM_V2_SKIP_WC_IMPORT_MAINT` | Enabled | Set to `0`, `false`, `FALSE`, `off`, or `OFF` to disable | `rust/backend-xnu-adreno/src/lib.rs` | Probes kernel-verified `NativeAdrenoMapFlagRequireUncached` WC/NC imports to skip redundant submit-time userspace `dc cvac` |
++| `NM_V2_GL_ASYNC_COMMIT` | Disabled (inline eligible GL CBs) | First character `'1'` restores async offload | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | Controls inline submission for eligible OpenGL command buffers (buffers with waits, split segments, or shadow work always fall back to `_submitQueue`) |
++| `NM_V2_GCD_COMPLETION` | Disabled (dedicated non-RT executor) | First character `'1'` falls back to GCD `_completionQueue` | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | Controls completion callback dispatch on non-real-time command queues |
++| `NM_V2_ZERO_FULL_DESC_SLICE` | Disabled (selective zeroing) | Non-empty value whose first character is not `'0'` (for example `'1'`) enables full zeroing | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | Restores zeroing the entire descriptor slice on every render pass instead of selective slot zeroing |
++
+ ## Adding an argument
+ 
+ 1. Add the default to `[payload] kernel_args`.
+diff --git a/docs/zh/drivers/adreno740.md b/docs/zh/drivers/adreno740.md
+index dc92dd7..5a4545c 100644
+--- a/docs/zh/drivers/adreno740.md
++++ b/docs/zh/drivers/adreno740.md
+@@ -25,7 +25,16 @@ Metal → AdrenoMetal → metal2vulkan → Turnip → Darwin KMD → Adreno740 
+ 
+ 每个环独立记录已排队的上下文和页表。CP 在 `CP_SMMU_TABLE_UPDATE` 后记录实际执行的页表，抢占恢复该快照。切环保存 GMEM，执行性能计数器 SRAM postamble，并保持 GMU keepalive，直到目标环 WPTR 恢复。读指针使用各环自己的 shadow。fence 历史表绕回后，未完成任务仍保留正确的环归属。
+ 
+-参考实现用 `gpu-preempt=2` 启用模式 2。模式 1 仅将 low/background 请求送往 ring 1，模式 0 使用单环。由 CPU 切换页表时也仅使用 ring 0。切环超时为 1 秒。切换失败后停止抢占，恢复流程在 ring 0 重放待执行任务，诊断记录保留失败信息。
++参考实现用 `gpu-preempt=2` 启用模式 2。模式 1 仅将 low/background 请求送往 ring 1，模式 0 使用单环。由 CPU 切换页表时也仅使用 ring 0。切环超时为 1 秒。切换失败后停止抢占，恢复流程在 ring 0 重放待执行任务，诊断记录保留失败信息。`gpu-preempt-min-slice-us`（默认 `1200`，范围 `0..4000`）用于设置 ring 0 无排队作业时 ring 1 的最小执行时间片（微秒）。
++
++## 客户端导入一致性与缓存维护
++
++- **可选 WB-IS RW 一致性导入**：当 `gpu-import-rw-coherent=1`（默认）时，非合成器客户端可按标志为符合条件的表面请求 write-back inner-shareable RW 导入（`NativeAdrenoParamsImportRwCoherent = 128`），合成器扫描输出与 `ownerUncached` 表面被排除。
++- **已验证 WC 导入探测**：`BoMap` 支持 `NativeAdrenoMapFlagRequireUncached = 1`（`NativeAdrenoParamsImportUncachedProbe = 256`），仅在内核确认导入页为 `ownerUncached` 时返回成功，用户态据此跳过提交期冗余 `dc cvac`。
++- **两阶段无锁完成退休**：完成期 `dc civac` 在释放全局提交锁之后执行，并在执行窗口内阻断并发提交以保证跨 VM 别名安全与单环退休顺序。
++- **提交期清理跳过与调度钩子**：`gpu-impw-seed-skip` 默认设为 `2`（匹配 `cpu_tag` 与页范围时跳过合格读/写提交清理，保留完成期维护）。`NativeAdrenoPublish.cpp` 导出 `native_adreno_submit_count()`，并在非合成器提交路径调用弱引用 `sheng_sched_note_gpu_client_thread()` 通知调度器。
++
++完整的内核参数与回退设置见[启动参数](/zh/xnu/boot-arguments#gpu-driver-arguments)。
+ 
+ 调度恢复从最早未完成的 fence 开始重放。捕获到 SMMU 故障时，按故障作业策略恢复，并在复位前记录故障。每次失败切换累计一次超时。GPU trace 事件 70 保存恢复 fence、已完成前缀、重放数量、策略标志和 SMMU 寄存器。
+ 
+diff --git a/docs/zh/xnu/boot-arguments.md b/docs/zh/xnu/boot-arguments.md
+index ec2c4b1..05dfb0a 100644
+--- a/docs/zh/xnu/boot-arguments.md
++++ b/docs/zh/xnu/boot-arguments.md
+@@ -90,6 +90,64 @@ mtype -i out/<device>/<os_profile>/<config>/payload/payload.img ::/EFI/UniXNU/un
+ 
+ 上表包含板级参数。设备使用的集合以设备页面和板级文件为准。
+ 
++## GPU 驱动参数（Adreno740） {#gpu-driver-arguments}
++
++以下内核参数由 `Adreno740` 解析，在下次引导生效。缓存维护与分环调度机制见 [Adreno740](/zh/drivers/adreno740)。
++
++| 参数 | 默认值 | 回退 / 禁用 | 解析位置 | 用途 |
++| --- | --- | --- | --- | --- |
++| `gpu-preempt=0..2` | `0`（板级可设 `2`） | `0` | `NativeAdrenoSubmit.cpp` | 选择抢占分环模式：`0` 为单环，`1` 仅将低/后台请求送入 ring 1，`2` 将普通及更低优先级请求送入 ring 1 |
++| `gpu-preempt-min-slice-us=<n>` | `1200`（范围 `0..4000`） | `0` | `NativeAdrenoSubmit.cpp` | 设置 ring 0 无排队作业时 ring 1 的最小执行时间片（微秒）；设 `0` 恢复 ring 0 立即抢占 |
++| `gpu-impw-seed-skip=0..2` | `2`（非法值回落 `2`） | `1` 或 `0` | `NativeAdrenoVm.cpp` | 控制已导入表面提交期 CPU 缓存清理跳过策略（需匹配 `cpu_tag` 与页范围，完成期 `dc civac` 始终保留）：`0` 关闭，`1` 仅跳过合格只读条目，`2` 扩展到合格写入条目 |
++| `gpu-import-rw-coherent=0\|1` | `1`（开启） | `0` | `NativeAdrenoUserClient.cpp` | 允许非合成器客户端为通过资格校验的 RW 导入表面请求 WB-IS 一致性映射（排除合成器扫描输出与 `ownerUncached` 表面） |
++| `gpu-maint-scoped=0\|1` | `1`（开启） | `0` | `NativeAdrenoVm.cpp` | 仅对提交清单中引用的导入表面做局部缓存维护；设 `0` 回退全表维护 |
++| `gpu-maint-all=0\|1` | `0`（关闭） | `0` | `NativeAdrenoVm.cpp` | 强制全表缓存维护，并同时禁用 `gpu-maint-scoped` 与 `gpu-impw-seed-skip` |
++| `gpu-status-page=0\|1` | `1`（开启） | `0` | `NativeAdrenoUserClient.cpp` | 启用只读共享 fence 状态页；设 `0` 回退 `GetStatus` 陷入 |
++| `gpu-fence-wake=0\|1` | `1`（开启） | `0` | `NativeAdrenoSubmit.cpp` | 由 GPU 完成中断唤醒 fence 等待者；设 `0` 改为定时轮询 |
++| `gpu-pool=0\|1` | `1`（开启） | `0` | `NativeAdrenoMemory.cpp` | 启用内核 GPU 内存池复用；设 `0` 关闭复用 |
++
++## 异构 CPU 调度参数（SM8550） {#cpu-scheduling-arguments}
++
++以下参数由 SM8550 板级调度补丁（`patches/xnu-12377/sheng-edge-prime-cpu.patch`）与 `CpuFreqProbe.cpp` 解析。所有规则均让位于实时线程（`sched_pri >= BASEPRI_RTQUEUES`），且仅在存在活跃 GPU 渲染租约（250 ms）时启用渲染隔离。
++
++| 参数 | 默认值 | 回退 / 禁用 | 解析位置 | 用途 |
++| --- | --- | --- | --- | --- |
++| `edge-prime-cpu=<cpu>` | `7` | `-1` | `sheng-edge-prime-cpu.patch` | 通过私有 `bound_runq` 将活跃 GPU 渲染线程保留在主核（CPU 7，Cortex-X3），并在活跃渲染期间将 `WindowServer` 导流至 A715（CPU 3、4） |
++| `edge-gpu-render-boost=0\|1` | `1`（开启） | `0` | `sheng-edge-prime-cpu.patch` | 启用 250 ms GPU 渲染租约、主核保留与活跃 GPU 渲染线程的 `DF`/`FG` 交互分下限 |
++| `edge-ep-bg-keep=0\|1` | `1`（开启） | `0` | `sheng-edge-prime-cpu.patch` | 活跃 GPU 渲染期间将偏好小核的 `UT`/`BG` 后台线程保留在 A510，避免迁移到 Gold 核 |
++| `edge-gold-spill-e=0\|1` | `1`（开启） | `0` | `sheng-edge-prime-cpu.patch` | 在 Gold 降推荐生效且 Gold 核过载时，允许普通（`role == 0`）任务向空闲 A510 溢流 |
++| `edge-gold-lmh-shed=0..3` | `1`（超过 `3` 钳位到 `3`） | `0` | `CpuFreqProbe.cpp`、`ThermalPolicy.h` | 活跃 GPU 渲染、主核忙度不少于 50% 且出现主核 LMh 限频或至少 3 颗 Gold 核高负载时降低 A710 推荐度：`0` 禁用（`0xFF`），`1` 固定停放 CPU 6（`0xBF`），`2` 固定停放 CPU 5 与 6（`0x9F`），`3` 在 `0xBF` 与 `0x9F` 之间自适应；热压等级达到 3 及以上时立即恢复 `0xFF` |
++| `edge-pe-spill=0\|1` | `0`（关闭） | `0` | `zzzzzzzzzzz-sheng-edge-matrix.patch` | 在双集群 Edge 矩阵中启用 P/E 集群溢出调度 |
++
++## CPU 与 GPU 调频及温控参数（SM8550） {#dvfs-thermal-arguments}
++
++在 SM8550-AB 上，`GpuPowerProbe.cpp` 的有效 GPU OPP 档位 `1..8` 对应 `220, 295, 348, 401, 475, 550, 615, 680 MHz`。
++
++| 参数 | 默认值 | 回退 / 禁用 | 解析位置 | 用途 |
++| --- | --- | --- | --- | --- |
++| `cpufreq-thermal-legacy=0\|1` | `0`（关闭） | `1` | `CpuFreqProbe.cpp` | 切回旧版 `over_any` 75% / 50% 温控路径，并禁用新版分域退频与 Gold 停核逻辑 |
++| `cpufreq-e-shed=0\|1` | `1`（开启） | `0` | `CpuFreqProbe.cpp` | 启用 E 核优先温控退频（不低于 `768 MHz`）及渲染/停核且主核忙度不少于 50% 时的 `d0` 效率拐点封顶（`1344`、`1017.6`、`902.4 MHz`） |
++| `cpufreq-prime-frame-pct=<0..100>` | `100` | `60` | `CpuFreqProbe.cpp` | 设置活跃 GPU 渲染期内主核域（`d2`）的非 Turbo 帧期频率下限百分比 |
++| `cpufreq-d1-lmh-cap=<mhz>` | 省略（`2323200 kHz`） | `0` | `CpuFreqProbe.cpp` | 在共享 `VDD_APC1` 且 `d2` 忙度不少于 50% 时施加 `d1` 协同防过压上限（`2323.2`、`2188.8`、`2054.4 MHz`）以保护主核频率（显式非零值钳位至 `2188..2803` MHz，设 `0` 禁用） |
++| `cpufreq-d2-shed-turbo=0\|1` | `0`（关闭） | `0` | `CpuFreqProbe.cpp` | 实验开关：允许在 Gold 停核生效且 `d2` 未触发限频时尝试投 `3187.2 MHz` Turbo |
++| `gpu-dcvs-min=<1..8>` | `3`（`348 MHz`） | 按需设档位（如 `8` 对应 `680 MHz`） | `GpuPowerProbe.cpp` | 设置最低 GPU OPP 档位（仍受当前温控上限约束） |
++| `gpu-dcvs-active-min=<1..8>` | `3`（`348 MHz`） | `6`（`550 MHz`） | `GpuPowerProbe.cpp` | 设置活跃负载期的最低 GPU OPP 档位（实际下限取 `max(floor, activeMin)`） |
++| `gpu-dcvs-display-top=0\|1` | `0`（关闭） | `1` | `GpuPowerProbe.cpp` | 设为 `1` 时，在 GPU 忙度不少于 3% 且距上次显示活动不超过 250 ms 时请求最高档（`680 MHz`） |
++| `gpu-dcvs-thermal=0\|1` | `1`（开启） | `0` | `GpuPowerProbe.cpp` | 启用 GPU 渐进温控上限（`88`、`92`、`96 C` 配 `2 C` 迟滞分别限至 7、6、4 档，叠加 `TRAPPING` 4 档），在楼层、触控和唤醒投票之后强制执行（即使设 `0` 仍保留 `SLEEPING` 1 档保护） |
++| `gpu-dcvs-span=<1..8>` | `3`（每窗口名义 16 ms） | `1` | `GpuPowerProbe.cpp` | 设置 GPU 负载估计与升降档判断汇总的采样窗口数量 |
++
++## NativeMetal 进程环境变量 {#nativemetal-env-vars}
++
++以下环境变量由 `UniXNU/NativeMetal` 按进程读取，并在首次初始化时缓存。
++
++| 环境变量 | 默认行为 | 覆盖 / 回退方式 | 解析位置 | 用途 |
++| --- | --- | --- | --- | --- |
++| `NM_V2_COHERENT_CLIENT_IOSURFACE` | 非合成器进程默认开启 | 设为 `0`、`false`、`FALSE`、`off` 或 `OFF` 关闭 | `rust/backend-xnu-adreno/src/lib.rs` | 当内核通告 `IMPORT_RW_COHERENT` 时，允许非合成器客户端外部 IOSurface 请求 WB-IS 一致性 RW 导入（`WindowServer` 与 `backboardd` 始终关闭） |
++| `NM_V2_SKIP_WC_IMPORT_MAINT` | 默认开启 | 设为 `0`、`false`、`FALSE`、`off` 或 `OFF` 关闭 | `rust/backend-xnu-adreno/src/lib.rs` | 通过内核 `NativeAdrenoMapFlagRequireUncached` 探测已验证的 WC/NC 导入并跳过冗余提交侧用户态 `dc cvac` |
++| `NM_V2_GL_ASYNC_COMMIT` | 默认关闭（合格 GL CB 内联提交） | 首字符为 `'1'` 时恢复异步提交 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | 控制合格 OpenGL 命令缓冲是否内联提交（包含等待、分段或 shadow 工作的命令缓冲仍回退 `_submitQueue`） |
++| `NM_V2_GCD_COMPLETION` | 默认关闭（非 RT 专用执行器） | 首字符为 `'1'` 时回退 GCD `_completionQueue` | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | 控制非实时命令队列的完成回调派发路径 |
++| `NM_V2_ZERO_FULL_DESC_SLICE` | 默认关闭（选择性清零） | 非空且首字符不为 `'0'` 的值（例如 `'1'`）启用整段清零 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | 开启后每个渲染通道恢复整段描述符切片清零，而不是仅清零活跃槽位 |
++
+ ## 新增参数
+ 
+ 1. 把默认值加入 `[payload] kernel_args`。
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index d74095b..bf046d9 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -47,6 +47,12 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0013-runtime-m49-over-seed-audit-fixes.patch',
+     '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',
+     '0096-consumer-worker-start.patch',
++    '0090-discard-uncommitted-queue-reservations.patch',
++    '0091-compressed-unknown-texture-usage.patch',
++    '0092-depth-stencil-attachment-read-shadows.patch',
++    '0093-opt-in-native-depth-stencil-feedback.patch',
++    '0097-stage-io-half-rgb9e5.patch',
++    '0098-gl-language-version.patch',
+ ]]
+ 
+ 
+diff --git a/scripts/build-fileset-release-reference.py b/scripts/build-fileset-release-reference.py
+index 2e87000..a5b5a5e 100644
+--- a/scripts/build-fileset-release-reference.py
++++ b/scripts/build-fileset-release-reference.py
+@@ -16,6 +16,23 @@ def file_hash(path):
+         return hashlib.file_digest(stream, 'sha256').hexdigest()
+ 
+ 
++def archive_hash(path):
++    """Hash an ar archive by member names and contents only; the symbol table and headers are not deterministic."""
++    data = Path(path).read_bytes()
++    if not data.startswith(b'!<arch>\n'):
++        return file_hash(path)
++    digest, at = hashlib.sha256(), 8
++    while at + 60 <= len(data):
++        head = data[at:at + 60]; name = head[:16].decode().strip(); size = int(head[48:58].decode().strip()); at += 60
++        body = data[at:at + size]
++        if name.startswith('#1/'):
++            n = int(name[3:]); name = body[:n].rstrip(b'\0').decode(); body = body[n:]
++        if not name.startswith('__.SYMDEF'):
++            digest.update(name.encode() + b'\0' + hashlib.sha256(body).digest())
++        at += size + (size & 1)
++    return digest.hexdigest()
++
++
+ def tree_hash(path):
+     """Hash inputs by content; follow SDK header-directory links as the compiler does."""
+     if not path.is_dir():
+@@ -91,7 +108,7 @@ def main():
+         'script': file_hash(Path(__file__)),
+         'source': tree_hash(root / '.cache/xnu-work'),
+         'sdk': tree_hash(sdk),
+-        'archives': {str(p.relative_to(root)): file_hash(p) for p in archives + forced},
++        'archives': {str(p.relative_to(root)): archive_hash(p) for p in archives + forced},
+         'versions': {name: os.environ.get(name, default) for name, default in (
+             ('UNIXNU_IOS_VERSION', '26.0'), ('UNIXNU_XNU_DARWIN', '25.5.0'),
+             ('UNIXNU_XNU_VERSION', '12377.121.6'))},
+@@ -133,7 +150,7 @@ def main():
+         f'DEPLOYMENT_LINKER_FLAGS=-Wl,-ios_version_min,{os.environ.get("UNIXNU_IOS_VERSION", "26.0")}',
+         f'RC_DARWIN_KERNEL_VERSION={os.environ.get("UNIXNU_XNU_DARWIN", "25.5.0")}',
+         f'RC_ProjectSourceVersion={os.environ.get("UNIXNU_XNU_VERSION", "12377.121.6")}',
+-        f'BUILD_LTO={int(options.lto)}','BOUND_CHECKS=0','BUILD_WERROR=0','MAKEJOBS=-j8',
++        f'BUILD_LTO={int(options.lto)}','BOUND_CHECKS=0','BUILD_WERROR=0','MAKEJOBS=-j'+os.environ.get('JOBS','8'),
+         f'LDFLAGS_KERNEL_LTO=-miphoneos-version-min={inputs["versions"]["UNIXNU_IOS_VERSION"]} -Wl,-mllvm,-inline-threshold=100',
+         f'CFLAGS_EXTRA={flags}',
+         'copyio.o_CFLAGS_ADD=-march=armv8.1-a','pcb.o_CFLAGS_ADD=-march=armv8.1-a',
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..1ba3e1f 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -49,6 +49,11 @@ if [ -z "${UNIXNU_PATCH_LIST:-}" ]; then
+ # Remove them first so earlier independent patches retain their idempotent checks.
+ # The same holds for the boot-time GPU addon mount and the staged system apps copy (zzy), which edit the owner Data mount function
+ # inside the systemos patch. Reverse newest first; the loop below re-applies them in name order.
++# fuxi 2026-12-05: reversing and re-applying the late patches rewrites their files (a header and osfmk/kern/Makefile among them),
++# so make rebuilt most of the kernel every run. Files whose content comes back the same get their old time back.
++XNU_MTIME_SNAPSHOT=$(mktemp)
++(cd .cache/xnu-work && for f in $(cat "$ROOT"/patches/xnu/zz*.patch 2>/dev/null | sed -n 's#^+++ b/##p' | sort -u); do
++  [ -f "$f" ] && printf '%s %s %s\n' "$(stat -f %m "$f")" "$(md5 -q "$f")" "$f"; done) > "$XNU_MTIME_SNAPSHOT"
+ for LATE_PATCH in "$ROOT/patches/xnu/zzz-boot-progress.patch" "$ROOT/patches/xnu/zzyb-native-cryptex-os-view.patch" \
+     "$ROOT/patches/xnu/zzy-staged-system-apps.patch" "$ROOT/patches/xnu/zzy-native-gpu-addon-mount.patch" \
+     "$ROOT/patches/xnu/zzyc-owner-skip-launch-constraints.patch"; do
+@@ -62,6 +67,9 @@ for PATCH in "$ROOT"/patches/xnu/*.patch "$ROOT"/kits/XnuPrelink/patches/*.patch
+     git -C .cache/xnu-work apply "$PATCH"
+   fi
+ done
++(cd .cache/xnu-work && while read -r XNU_T XNU_H XNU_F; do
++  [ -f "$XNU_F" ] && [ "$(md5 -q "$XNU_F")" = "$XNU_H" ] && touch -t "$(date -r "$XNU_T" +%Y%m%d%H%M.%S)" "$XNU_F"; done < "$XNU_MTIME_SNAPSHOT")
++rm -f "$XNU_MTIME_SNAPSHOT"
+ fi
+ export XNU_AVAILABILITY_PL=$ROOT/.cache/fakeroot/usr/local/libexec/availability.pl
+ python3 scripts/prepare-xnu-source.py
+diff --git a/scripts/prepare-xnu-source.py b/scripts/prepare-xnu-source.py
+index 93a0341..e99b4f1 100755
+--- a/scripts/prepare-xnu-source.py
++++ b/scripts/prepare-xnu-source.py
+@@ -96,7 +96,16 @@ def restore(entry, destination=DESTINATION, tag=TAG):
+     target = destination / name
+     if target.exists():
+         return None
+-    data = fetch(entry['download_url'])
++    try:
++        data = fetch(entry['download_url'])
++    except OSError:
++        # fuxi: offline fallback, a previous build's source copy (blob hash still checked below)
++        import glob
++        rel = str(target).split('.cache/xnu-work/', 1)[-1]
++        hits = sorted(glob.glob('build/xnu/fileset-reference/*/source/' + rel))
++        if not hits:
++            raise
++        data = Path(hits[0]).read_bytes()
+     digest = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+     if digest != entry['sha']:
+         raise ValueError(f'Git blob hash mismatch: {entry["name"]}')
+diff --git a/scripts/xnu-panic-screen.c b/scripts/xnu-panic-screen.c
+index 188a2c8..2ca6265 100644
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -76,6 +76,7 @@ static void put (struct ctx *g, u8 c)
+   if (g->y + line > g->h) {
+     return;
+   }
++  if (c > 122) c = '?';
+   u64 glyph = gFont[c - 32];
+   u32 top = (u32)(glyph >> 32), bottom = (u32)glyph;
+   for (row = 0; row < 12; row++) {
+@@ -299,4 +300,11 @@ __attribute__((naked, noreturn, section(".text.a_common"))) void panic_screen_co
+ }
+ 
+ #include "Font.h"
+-__attribute__((section(".text.z_font"))) const u64 gFont[] = GLYPH_FONT;
++/* The probe padding after the cave sequence can leave as little as ~0xa40 bytes on current
++ * kernel layouts, while the panic screen with the full 96-glyph font is 0xa4f. Panic text
++ * never prints { | } ~ (put() maps control chars to space already and clamps the rest), so
++ * carry 32..122 only. GLYPH_FONT's excess initializers are a documented C warning, not an
++ * error; the font table is the one size-stable part of this image, so the margin holds
++ * regardless of kernel layout shifts. */
++#pragma clang diagnostic ignored "-Wexcess-initializers"
++__attribute__((section(".text.z_font"))) const u64 gFont[91] = GLYPH_FONT;

@@ -1,0 +1,2219 @@
+# AdrenoMetal: changes against https://github.com/UniXNU/AdrenoMetal.git @ bfb49d4e7230e03898a51dea0d51c2ba79e69645 (merge-base with origin/main)
+# apply: git -C <checkout of bfb49d4e7230e03898a51dea0d51c2ba79e69645> apply AdrenoMetal.patch
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index eb6395a..1e1c6da 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -388,6 +388,14 @@ static id deviceForPort(unsigned port) {
+         // to static VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on the same binary.
+         if (bootArgSet("m2v-dyn-fb=0")) setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);
+         else unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
++        // Separate depth/stencil compatibility: production pruning/continuations and
++        // an opt-in native-feedback comparison, selected before device creation.
++        setenv("NATIVE_METAL_DS_PRUNE", bootArgSet("m2v-ds-prune=0") ? "0" : "1", 1);
++        setenv("NATIVE_METAL_DS_CONTINUE", bootArgSet("m2v-ds-continue=0") ? "0" : "1", 1);
++        char dsFeedbackPath[1024];
++        const bool dsFeedback = bootArgSet("m2v-ds-feedback=1")
++            || requestedPath("NativeAdrenoMetal.ds-feedback", dsFeedbackPath, sizeof dsFeedbackPath);
++        setenv("NATIVE_METAL_DS_FEEDBACK", dsFeedback ? "1" : "0", 1);
+         // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
+         if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
+         else unsetenv("METAL2VULKAN_FE_DEDUP");
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b0e4293..5af06dc 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -795,8 +795,14 @@ static void logTexture(const char *kind,MTLTextureDescriptor *d,IOSurfaceRef sur
+ __attribute__((weak)) volatile uint32_t native_prime_scope;              // 0 no pass yet, 1 loaded bundles only, 2 the whole system
+ }
+ #endif
++static void fuxiSurfaceProbe(const char *what,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,long detail);
+ static void refuseSurface(uint32_t step,IOSurfaceRef surface,MTLTextureDescriptor *d,NSUInteger plane,uint64_t offset,uint64_t row) {
+  gSurfaceRefusals++;
++ fuxiSurfaceProbe("REFUSED",d,surface,plane,(long)step);
++ // fuxi round 220: why (the runtime's last error) and where (offset, row) a surface texture was refused
++ os_log(OS_LOG_DEFAULT,"fuxi-surftex %{public}s refused step %u plane %lu off %llu row %llu alloc %zu err %{public}s",getprogname(),step,
++        (unsigned long)plane,(unsigned long long)offset,(unsigned long long)row,surface?IOSurfaceGetAllocSize(surface):0,
++        step==5?(nmb_last_error()?:"?"):"-");
+  SurfaceRefusal r={step,surface?IOSurfaceGetPixelFormat(surface):0,surface?(uint32_t)IOSurfaceGetPlaneCount(surface):0,(uint32_t)plane,
+                    d?(uint32_t)d.pixelFormat:0,offset,row,surface?IOSurfaceGetAllocSize(surface):0,d?d.width:0,d?d.height:0,
+                    surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,textureRotation(d),textureFlag(d,"framebufferOnly")};
+@@ -1260,6 +1266,7 @@ @interface NBBuffer : NBObject
+ @interface NBTexture : NBObject
+ @property(nonatomic) NmbTexture *handle;
+ @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
++@property(nonatomic) uint32_t xr10;    // the Apple XR10 format asked for, carried on RGBA16Float (0: none)
+ - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
+ @property(nonatomic) NmbTextureDescriptor descriptor;
+ @property(nonatomic,strong) NBBuffer *buffer;
+@@ -1503,6 +1510,10 @@ static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffe
+ // mode is approximated (the texels it stores, their neighbours' mean between).
+ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
+ static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
++// Carry GPU-owned Apple XR10 textures and render/tile pipelines on RGBA16Float (115) when the backend
++// does not support ExtendedRange textures or blended XR10 render pipelines directly.
++static bool isXr10Format(uint64_t format) {return format==550 || format==552 || format==554 || format==555 || format==576 || format==577;}
++static uint64_t xr10Carrier(uint64_t format) {(void)format;return 115 /* MTLPixelFormatRGBA16Float */;}
+ struct PvrtcColor {float r,g,b,a;};
+ static int pvrtc45(int v) {return (v<<1)|(v>>3);}
+ static int pvrtc35(int v) {return (v<<2)|(v>>1);}
+@@ -1642,7 +1653,7 @@ - (void)dealloc {
+ }
+ - (void)countUse {if(surfaceUseCmdbufEnabled())return;if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+-- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
++- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:(_xr10?_xr10:_descriptor.format));}
+ - (NSUInteger)width {return _descriptor.width;}
+ - (NSUInteger)height {return _descriptor.height;}
+ - (NSUInteger)depth {return _descriptor.depth;}
+@@ -1675,21 +1686,29 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
++ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+- return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
++ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
++ NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
++ if(v && origXr10)v.xr10=origXr10;
++ return (id<MTLTexture>)v;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
+  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
++ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
++ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
+  NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
+- if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
++ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}
+  return (id<MTLTexture>)v;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
+  const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};
++ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
++ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
+  NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
+- if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
++ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}
+  return (id<MTLTexture>)v;
+ }
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+@@ -1822,7 +1841,12 @@ static uint32_t surfaceSeed(const void *context) {
+  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
+  if(!chromaRow && b3a8Planes(surface,IOSurfaceGetAllocSize(surface),computed)){chromaOffset=computed[2];chromaRow=computed[3];}
+  // Pass buffer.importedSurface (retained by the buffer's release callback), never the caller's temporary surface handle.
+- const void *seedContext=(const void *)buffer.importedSurface;
++ // fuxi round 206: a decoder's picture surfaces (VideoToolbox's pool, written by the VPU / the kernel's VT host) change without
++ // their seed moving -- nothing unlocks them for writing -- so a seeded texture over one kept its first picture for ever (the
++ // video stayed on its cover). Those formats refresh once a command buffer, as an unseeded surface does.
++ const uint32_t surfaceFormat=IOSurfaceGetPixelFormat(surface);
++ const bool decoderPicture=surfaceFormat=='420v' || surfaceFormat=='420f' || surfaceFormat=='x420' || surfaceFormat=='xf20';
++ const void *seedContext=decoderPicture?nullptr:(const void *)buffer.importedSurface;
+  NmbTexture *handle=nmb_texture_new_on_surface(gDevice,buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
+   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,surfaceYCbCrMatrix(surface),
+   seedContext ? surfaceSeed : nullptr, seedContext);
+@@ -1886,13 +1910,14 @@ @interface NBFunction : NBObject
+ @property(nonatomic,strong) NSData *bitCodeHashData;
+ @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
+ @end
+-@interface NBFunctionConstant : NSObject
++@interface NBFunctionConstant : MTLFunctionConstant
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLDataType type;
+ @property(nonatomic) NSUInteger index;
+-@property(nonatomic,getter=isRequired) BOOL required;
++@property(nonatomic) BOOL required;
+ @end
+ @implementation NBFunctionConstant
++@synthesize name=_name,type=_type,index=_index,required=_required;
+ @end
+ @interface NBFunctionAttribute : NSObject
+ @property(nonatomic,copy) NSString *name;
+@@ -2084,6 +2109,15 @@ - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstant
+  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
+  handler(function,error);
+ }
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {
++ (void)pipelineLibrary;
++ return [self newFunctionWithName:name constantValues:values error:error];
++}
++- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary
++                     completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
++ (void)pipelineLibrary;
++ [self newFunctionWithName:name constantValues:values completionHandler:handler];
++}
+ - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+ // A specialized name is the exported link symbol; sourceName keeps library lookup exact.
+ - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
+@@ -4035,6 +4069,19 @@ - (BOOL)skipDraw {
+  return skip.pass && self.commandBuffer.dumpPasses==skip.pass && index>=skip.first && index<=skip.last;
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
++ // fuxi round 287: Metal's private primitive type 6, the triangle fan, which OpenGL ES (AppleMetalGLRenderer) draws GL_TRIANGLE_FAN with
++ // (bilibili's video quad); the runtime has no fan, so it is drawn as the triangle list (start, start+k, start+k+1).
++ if((NSUInteger)t==6) {
++  if(n<3)return;
++  const NSUInteger triangles=n-2;
++  id<MTLBuffer> indices=[(id<MTLDevice>)gDeviceObject newBufferWithLength:triangles*3*sizeof(uint32_t) options:MTLResourceStorageModeShared];
++  if(!indices){[self.commandBuffer refuse:@"triangle fan: no index buffer"];return;}
++  uint32_t *w=(uint32_t *)indices.contents;
++  for(NSUInteger k=1;k<=triangles;k++){*w++=(uint32_t)s;*w++=(uint32_t)(s+k);*w++=(uint32_t)(s+k+1);}
++  [(id<MTLRenderCommandEncoder>)self drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:triangles*3 indexType:MTLIndexTypeUInt32
++      indexBuffer:indices indexBufferOffset:0 instanceCount:i baseVertex:0 baseInstance:b];
++  return;
++ }
+  MetalTimeScope mtlScope;
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
+@@ -4054,6 +4101,20 @@ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
++ if((NSUInteger)t==6) {   // fuxi round 287: indexed triangle fan, as a triangle list of the same indices
++  if(n<3)return;
++  const uint8_t *src=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
++  if(!src || o+n*size>b.length){[self.commandBuffer refuse:@"indexed triangle fan: unreadable indices"];return;}
++  auto at=[&](NSUInteger j){uint32_t x=0;memcpy(&x,src+o+j*size,size);return x;};
++  const NSUInteger triangles=n-2;
++  id<MTLBuffer> indices=[(id<MTLDevice>)gDeviceObject newBufferWithLength:triangles*3*sizeof(uint32_t) options:MTLResourceStorageModeShared];
++  if(!indices){[self.commandBuffer refuse:@"indexed triangle fan: no index buffer"];return;}
++  uint32_t *w=(uint32_t *)indices.contents;
++  for(NSUInteger j=1;j<=triangles;j++){*w++=at(0);*w++=at(j);*w++=at(j+1);}
++  [(id<MTLRenderCommandEncoder>)self drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:triangles*3 indexType:MTLIndexTypeUInt32
++      indexBuffer:indices indexBufferOffset:0 instanceCount:i baseVertex:v baseInstance:bi];
++  return;
++ }
+  MetalTimeScope mtlScope;
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+  [self.commandBuffer own:b];
+@@ -5558,6 +5619,11 @@ static void journalComputePipeline(NBFunction *fn,NSString *label,uint64_t began
+ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
+ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *p,NSError **error) {
+  if(![(id)d.vertexFunction isKindOfClass:[NBFunction class]] || (d.fragmentFunction && ![(id)d.fragmentFunction isKindOfClass:[NBFunction class]])) {
++  // fuxi round 276: name the foreign classes (AppleMetalGLRenderer's pipelines were refused here, OpenGL ES drew nothing)
++  static std::atomic<unsigned> told{0};
++  if(told.fetch_add(1)<16)os_log(OS_LOG_DEFAULT,"fuxi-gl foreign render pipeline: vertex %{public}s fragment %{public}s label %{public}s",
++      d.vertexFunction?object_getClassName(d.vertexFunction):"nil",d.fragmentFunction?object_getClassName(d.fragmentFunction):"nil",
++      d.label.UTF8String?:"-");
+   if(error)*error=nbError(@"foreign function");return false;
+  }
+  if(![(NBFunction *)d.vertexFunction handle] || (d.fragmentFunction && ![(NBFunction *)d.fragmentFunction handle])) {
+@@ -5583,7 +5649,8 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
+  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
+-  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
++  const uint64_t fmt=isXr10Format((uint64_t)a.pixelFormat)?xr10Carrier((uint64_t)a.pixelFormat):(uint64_t)a.pixelFormat;
++  p->colors[i]={fmt,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+  }
+  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
+@@ -5780,6 +5847,9 @@ - (NSArray *)fragmentBindings {return _fragmentList;}
+ - (NSArray *)tileBindings {return @[];}
+ - (NSArray *)objectBindings {return @[];}
+ - (NSArray *)meshBindings {return @[];}
++// fuxi round 289: MTLRenderPipelineReflectionInternal's flags (a plain ivar there), read by OpenGL ES's renderer once its pipelines build;
++// unanswered it raised an unrecognized selector and bilibili quit on play. No usage is stated.
++- (uint64_t)usageFlags {return 0;}
+ @end
+ @interface NBComputePipelineReflection : MTLComputePipelineReflection
+ @property(nonatomic,strong) NSArray *argumentList;
+@@ -5787,6 +5857,7 @@ @interface NBComputePipelineReflection : MTLComputePipelineReflection
+ @implementation NBComputePipelineReflection
+ - (NSArray *)arguments {return _argumentList;}
+ - (NSArray *)bindings {return _argumentList;}
++- (uint64_t)usageFlags {return 0;}   // fuxi round 289: as the render reflection's
+ @end
+ // The runtime's JSON as objects (nil, with the reason logged, for a refusal).
+ static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what) {
+@@ -5976,6 +6047,7 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+ }
+ - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);
+  NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);
+  // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
+  // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
+@@ -5997,6 +6069,7 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+  }
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
++ else if(isXr10Format(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;
+  texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {return [self textureWithDescriptor:d offset:UINT64_MAX];}
+@@ -6100,10 +6173,125 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+ @protocol NBOriginalStitching
+ - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
+ @end
++// fuxi round 281: the GLIR blob is not AIR (a u32 kind, 3, and OpenGL's own serialized IR). Metal's compiler turns it into an LLVM
++// module with OpenGLES.framework's libGLVMPlugin (oglCodeGenServiceGenerateIR(context,blob,size) -> llvm::Module *, kind 3 going to
++// glpGenerateLLVMIRModule); the same is done here, in process, and the module is written out as bitcode for the bridge to load as AIR.
++#include <dlfcn.h>
++// fuxi round 298: OpenGL's clip space has z in [-w,w]; Metal's (and Vulkan's) in [0,w]. Apple's compiler converts a GL vertex function's
++// position as it compiles it (newFunctionWithGLIR's isES flag); libGLVMPlugin's module leaves GL's z, so bilibili's video quad (z -1 after
++// its projection) was clipped whole and drew no pixel. Before each return of the module's vertex function, position.z becomes (z+w)/2.
++static void nbGLRemapDepth(void *llvm,void *module) {
++ #define SYM(T,n) static auto n=(T)dlsym(llvm,#n)
++ typedef void *V;typedef void *B;
++ SYM(unsigned (*)(V,const char *),LLVMGetNamedMetadataNumOperands);SYM(void (*)(V,const char *,V *),LLVMGetNamedMetadataOperands);
++ SYM(unsigned (*)(V),LLVMGetMDNodeNumOperands);SYM(void (*)(V,V *),LLVMGetMDNodeOperands);SYM(const char *(*)(V,unsigned *),LLVMGetMDString);
++ SYM(V (*)(V,const char *),LLVMGetNamedFunction);SYM(V (*)(V),LLVMGetFirstBasicBlock);SYM(V (*)(V),LLVMGetNextBasicBlock);
++ SYM(V (*)(V),LLVMGetBasicBlockTerminator);SYM(int (*)(V),LLVMGetInstructionOpcode);SYM(int (*)(V),LLVMGetNumOperands);
++ SYM(V (*)(V,unsigned),LLVMGetOperand);SYM(void (*)(V,unsigned,V),LLVMSetOperand);SYM(V (*)(V),LLVMGetModuleContext);
++ SYM(B (*)(V),LLVMCreateBuilderInContext);SYM(void (*)(B,V),LLVMPositionBuilderBefore);SYM(void (*)(B),LLVMDisposeBuilder);
++ SYM(V (*)(B,V,unsigned,const char *),LLVMBuildExtractValue);SYM(V (*)(B,V,V,unsigned,const char *),LLVMBuildInsertValue);
++ SYM(V (*)(B,V,V,const char *),LLVMBuildExtractElement);SYM(V (*)(B,V,V,V,const char *),LLVMBuildInsertElement);
++ SYM(V (*)(B,V,V,const char *),LLVMBuildFAdd);SYM(V (*)(B,V,V,const char *),LLVMBuildFMul);
++ SYM(V (*)(V,double),LLVMConstReal);SYM(V (*)(V,unsigned long long,int),LLVMConstInt);SYM(V (*)(V),LLVMTypeOf);SYM(int (*)(V),LLVMGetTypeKind);
++ SYM(V (*)(V),LLVMFloatTypeInContext);SYM(V (*)(V),LLVMInt32TypeInContext);
++ #undef SYM
++ if(!LLVMGetNamedMetadataNumOperands || !LLVMGetMDString || !LLVMBuildInsertElement || !LLVMSetOperand || !LLVMFloatTypeInContext)return;
++ if(LLVMGetNamedMetadataNumOperands(module,"air.vertex")!=1)return;   // fragment modules state air.fragment
++ V entry=nullptr;LLVMGetNamedMetadataOperands(module,"air.vertex",&entry);
++ if(!entry || LLVMGetMDNodeNumOperands(entry)<2)return;
++ V ops[8]={};const unsigned n=LLVMGetMDNodeNumOperands(entry);if(n>8)return;LLVMGetMDNodeOperands(entry,ops);
++ // the outputs list: the element whose first operand is the string air.position
++ int position=-1;const unsigned outs=LLVMGetMDNodeNumOperands(ops[1]);
++ if(outs>64)return;
++ V outList[64]={};LLVMGetMDNodeOperands(ops[1],outList);
++ for(unsigned i=0;i<outs && position<0;i++) {
++  if(!outList[i] || LLVMGetMDNodeNumOperands(outList[i])<1)continue;
++  V first[16]={};if(LLVMGetMDNodeNumOperands(outList[i])>16)continue;LLVMGetMDNodeOperands(outList[i],first);
++  unsigned len=0;const char *s=first[0]?LLVMGetMDString(first[0],&len):nullptr;
++  if(s && len==12 && !memcmp(s,"air.position",12))position=(int)i;
++ }
++ V fn=LLVMGetNamedFunction(module,"#main");
++ static std::atomic<unsigned> told{0};
++ if(position<0 || !fn){if(told.fetch_add(1)<4)os_log(OS_LOG_DEFAULT,"fuxi-gl depth remap: no position (%d) or #main",position);return;}
++ V cx=LLVMGetModuleContext(module);B b=LLVMCreateBuilderInContext(cx);
++ V f32=LLVMFloatTypeInContext(cx),i32=LLVMInt32TypeInContext(cx);
++ for(V bb=LLVMGetFirstBasicBlock(fn);bb;bb=LLVMGetNextBasicBlock(bb)) {
++  V term=LLVMGetBasicBlockTerminator(bb);
++  if(!term || LLVMGetInstructionOpcode(term)!=1 /* LLVMRet */ || LLVMGetNumOperands(term)<1)continue;
++  V value=LLVMGetOperand(term,0);const bool aggregate=LLVMGetTypeKind(LLVMTypeOf(value))==10 /* struct */;
++  if(!aggregate && position!=0)continue;
++  LLVMPositionBuilderBefore(b,term);
++  V pos=aggregate?LLVMBuildExtractValue(b,value,(unsigned)position,""):value;
++  V z=LLVMBuildExtractElement(b,pos,LLVMConstInt(i32,2,0),""),w=LLVMBuildExtractElement(b,pos,LLVMConstInt(i32,3,0),"");
++  V nz=LLVMBuildFMul(b,LLVMBuildFAdd(b,z,w,""),LLVMConstReal(f32,0.5),"");
++  V pos2=LLVMBuildInsertElement(b,pos,nz,LLVMConstInt(i32,2,0),"");
++  LLVMSetOperand(term,0,aggregate?LLVMBuildInsertValue(b,value,pos2,(unsigned)position,""):pos2);
++ }
++ LLVMDisposeBuilder(b);
++}
++static NSData *glirToBitcode(const uint8_t *blob,uint32_t size) {
++ typedef void *(*GenIR)(void *,const void *,size_t);
++ static GenIR gen;static void *(*ctxCreate)(void);static void *(*writeBC)(void *);
++ static const char *(*bufStart)(void *);static size_t (*bufSize)(void *);static void (*bufFree)(void *);static void (*modFree)(void *);
++ static void *ctx;static std::once_flag once;
++ std::call_once(once,[]{
++  void *llvm=dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",RTLD_NOW);
++  void *plugin=dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib",RTLD_NOW);
++  if(!llvm || !plugin){os_log(OS_LOG_DEFAULT,"fuxi-gl glir2bc dlopen failed: %{public}s",dlerror()?:"?");return;}
++  gen=(GenIR)dlsym(plugin,"oglCodeGenServiceGenerateIR");
++  ctxCreate=(void *(*)(void))dlsym(llvm,"LLVMContextCreate");writeBC=(void *(*)(void *))dlsym(llvm,"LLVMWriteBitcodeToMemoryBuffer");
++  bufStart=(const char *(*)(void *))dlsym(llvm,"LLVMGetBufferStart");bufSize=(size_t (*)(void *))dlsym(llvm,"LLVMGetBufferSize");
++  bufFree=(void (*)(void *))dlsym(llvm,"LLVMDisposeMemoryBuffer");modFree=(void (*)(void *))dlsym(llvm,"LLVMDisposeModule");
++  if(void (*init)(void)=(void (*)(void))dlsym(plugin,"oglCodeGenServiceInitialize"))init();
++  if(ctxCreate)ctx=ctxCreate();
++ });
++ if(!gen || !ctx || !writeBC || !bufStart || !bufSize)return nil;
++ static std::mutex lock;std::lock_guard<std::mutex> hold(lock);   // one LLVM context: not thread-safe
++ void *module=gen(ctx,blob,size);
++ static void *llvmHandle=dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",RTLD_NOW|RTLD_NOLOAD);
++ if(module && llvmHandle)nbGLRemapDepth(llvmHandle,module);
++ static std::atomic<unsigned> told{0};
++ if(!module){if(told.fetch_add(1)<8)os_log(OS_LOG_DEFAULT,"fuxi-gl glir2bc: no module (%u bytes)",size);return nil;}
++ void *buffer=writeBC(module);
++ NSData *out=buffer?[NSData dataWithBytes:bufStart(buffer) length:bufSize(buffer)]:nil;
++ if(buffer && bufFree)bufFree(buffer);
++ if(modFree)modFree(module);
++ return out;
++}
++extern "C" id native_bridge_metal_library_with_air(const void *bytes,size_t length);
++static id<MTLFunction> nbFunctionWithGLIR(const void *glir,NSUInteger type) {
++ static std::atomic<unsigned> told{0};
++ if(!glir)return nil;
++ uint32_t size;memcpy(&size,glir,4);
++ NSData *air=glirToBitcode((const uint8_t *)glir+4,size);
++ NBLibrary *library=air.length?native_bridge_metal_library_with_air(air.bytes,air.length):nil;
++ if(library)library.storage=air;
++ NSArray<NSString *> *names=library?[(id<MTLLibrary>)library functionNames]:nil;
++ id<MTLFunction> function=nil;
++ for(NSString *name in names) {
++  id<MTLFunction> f=[(id<MTLLibrary>)library newFunctionWithName:name];
++  if(f && (NSUInteger)f.functionType==type){function=f;break;}
++  if(f && !function)function=f;
++ }
++ if(!function && told.fetch_add(1)<8)os_log(OS_LOG_DEFAULT,"fuxi-gl glir type %lu bytes %u library %d names %lu -> %{public}s %{public}s err %{public}s",
++     (unsigned long)type,size,library!=nil,(unsigned long)names.count,function?object_getClassName(function):"nil",
++     function?function.name.UTF8String:"-",library?"-":lastError().UTF8String?:"?");
++ return function;
++}
++// _MTLDevice's own implementation (the device class's superclass): what OpenGL got before round 279.
++static id<MTLFunction> nbSuperGLIR(id device,SEL sel,const void *glir,id inputs,NSUInteger type,bool withInputs) {
++ Class base=class_getSuperclass(object_getClass(device));
++ IMP imp=base?class_getMethodImplementation(base,sel):nullptr;
++ if(!imp)return nil;
++ if(withInputs)return ((id(*)(id,SEL,const void *,id,NSUInteger))imp)(device,sel,glir,inputs,type);
++ return ((id(*)(id,SEL,const void *,NSUInteger))imp)(device,sel,glir,type);
++}
+ @interface NBDeviceMethods : NSObject
+ @end
+ static void fillBaseLimits(id device);
+ @implementation NBDeviceMethods
++- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point {(void)point;return NO;}
++- (BOOL)supportsPlacementSparse {return NO;}
+ - (NSString *)name {return gName;}
+ // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
+ // shader processors count as eight cores, which only sizes MPS's kernel choices.
+@@ -6119,6 +6307,36 @@ - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
+ // whose rows the device's linear image does not take is the runtime's copy (check_over), so 16 is safe; the runtime answer is the
+ // same (capabilities::IOSURFACE_ROW_ALIGNMENT). Linear textures over buffers keep the device's linear alignment.
+ - (NSUInteger)iosurfaceTextureAlignmentBytes {return 16;}
++// fuxi round 274: the bits of all colour attachments of one sample a framebuffer may hold. _MTLDevice reads it from its limits, which
++// this device leaves 0, and AppleMetalGLRenderer (GLDFramebufferRec::updateState) refuses every OpenGL ES framebuffer whose attachments
++// need more: glCheckFramebufferStatus answered GL_FRAMEBUFFER_UNSUPPORTED for every texture, bilibili's ijkplayer drew nothing (video
++// black, sound on). The GPU renders to memory, not to tile storage: eight RGBA32Float attachments, 1024 bits.
++- (NSUInteger)maxFramebufferStorageBits {return 1024;}
++// fuxi round 278: OpenGL ES shaders. AppleMetalGLRenderer (GLRFunctionCache::newFunctionWithGLIR) asks the device for each GL program's
++// vertex and fragment function with this SPI; _MTLDevice's own answer is Metal's _MTLFunctionInternal, which every render pipeline of
++// this device refuses as a foreign function, so every OpenGL ES draw was dropped (bilibili's video black, its canvas read back 0). The
++// GLIR blob (Metal's MTLLibraryDataWithGLIR) is a u32 length and that many bytes of AIR bitcode: the bridge loads it as a library and
++// answers the function it holds. inputsDescription only names the vertex inputs, which the pipeline's vertex descriptor carries.
++- (id<MTLFunction>)newFunctionWithGLIR:(const void *)glir functionType:(NSUInteger)type {
++ return nbFunctionWithGLIR(glir,type);
++}
++- (id<MTLFunction>)newFunctionWithGLIR:(const void *)glir inputsDescription:(id)inputs functionType:(NSUInteger)type {
++ (void)inputs;return nbFunctionWithGLIR(glir,type);
++}
++// The selectors AppleMetalGLRenderer really sends (round 278 answered only the generic name and was never called): Metal's own
++// _MTLDevice forwards each to newFunctionWithGLIR(device,type,glir,inputs,isES) with the same u32-length + AIR blob.
++- (id<MTLFunction>)newFunctionWithGLESIR:(const void *)glir functionType:(NSUInteger)type {
++ return nbFunctionWithGLIR(glir,type)?:nbSuperGLIR(self,_cmd,glir,nil,type,false);
++}
++- (id<MTLFunction>)newFunctionWithGLESIR:(const void *)glir inputsDescription:(id)inputs functionType:(NSUInteger)type {
++ return nbFunctionWithGLIR(glir,type)?:nbSuperGLIR(self,_cmd,glir,inputs,type,true);
++}
++- (id<MTLFunction>)newFunctionWithGLCoreIR:(const void *)glir functionType:(NSUInteger)type {
++ return nbFunctionWithGLIR(glir,type)?:nbSuperGLIR(self,_cmd,glir,nil,type,false);
++}
++- (id<MTLFunction>)newFunctionWithGLCoreIR:(const void *)glir inputsDescription:(id)inputs functionType:(NSUInteger)type {
++ return nbFunctionWithGLIR(glir,type)?:nbSuperGLIR(self,_cmd,glir,inputs,type,true);
++}
+ - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {return 16;}
+ - (uint64_t)registryID {return gRegistryID;}
+ - (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
+@@ -6180,7 +6398,7 @@ - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);
+  NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
+ }
+ // The options only choose Apple's event storage; the event is the same.
+-- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
++- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
+ - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle {
+  if(!handle || ![handle isKindOfClass:[MTLSharedEventHandle class]])return nil;
+  const mach_port_t port=handle.eventPort;
+@@ -6220,8 +6438,8 @@ - (NSUInteger)recommendedMaxWorkingSetSize {
+ // A descriptor the runtime refuses answers {0, 0}, as Metal answers one it makes no texture of.
+ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;uint64_t answer[2]={0,0};
+- if(textureDescriptor(d,&descriptor)&&!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
+-  NBLOG(@"native-metal: heap texture size (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());
++ if(textureDescriptor(d,&descriptor)){if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);if(!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
++  NBLOG(@"native-metal: heap texture size (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());}
+  if(iconMetalTrace()) {
+   static std::atomic<unsigned> queries{0};
+   if(queries.fetch_add(1)<64)GLOG(@"native-metal: heap query fmt %lu %lux%lu L%lu usage %#lx options %#lx optimized %d -> %#llx@%#llx descriptor %p",
+@@ -6305,6 +6523,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);
+  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(gLogTextures && textureLogTurn())
+   GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
+@@ -6314,11 +6533,23 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
++ else if(isXr10Format(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;
+  return (id<MTLTexture>)texture;
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+ // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
++// fuxi round 207 probe: which process makes textures over which surfaces (video: two-plane YCbCr), as os_log for fuxi-logdump.
++static std::atomic<uint32_t> gFuxiSurfaceProbe;
++static void fuxiSurfaceProbe(const char *what,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,long detail) {
++ const uint32_t n=++gFuxiSurfaceProbe;
++ if(n>60 && n%200)return;
++ os_log(OS_LOG_DEFAULT,"fuxi-surftex #%u %{public}s %{public}s fmt %08x planes %zu plane %lu id %u seed %u %zux%zu | desc fmt %lu %lux%lu usage %lx | %ld",
++        n,getprogname(),what,surface?IOSurfaceGetPixelFormat(surface):0,surface?IOSurfaceGetPlaneCount(surface):0,(unsigned long)plane,
++        surface?IOSurfaceGetID(surface):0,surface?IOSurfaceGetSeed(surface):0,surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,
++        d?(unsigned long)d.pixelFormat:0,d?(unsigned long)d.width:0,d?(unsigned long)d.height:0,d?(unsigned long)d.usage:0,detail);
++}
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
++ if(surface)fuxiSurfaceProbe("make",d,surface,plane,0);   // fuxi round 220: single-plane (BGRA render targets) too
+  // A planar surface (Apple's lossless-compressed BGRA spelling has one plane, video formats two) is imported whole; the texture starts at
+  // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
+  const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
+@@ -6343,6 +6574,24 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  const size_t bytes=(allocation+page-1)&~(page-1);
+  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
++ // fuxi round 256: video players (bili-universal, AVPlayer layers) ask for a plane texture with a channel swizzle and ShaderWrite or
++ // RenderTarget usage. The runtime refuses that pair (Refusal::TextureSwizzleWithWrites), so every decoded frame was dropped and the
++ // video stayed black. A swizzled view is only ever sampled: keep the swizzle, drop the write usages, on a copy of the descriptor.
++ if(@available(iOS 13.0,*)){
++  const MTLTextureSwizzleChannels sw=d.swizzle;
++  const bool swizzled=sw.red!=MTLTextureSwizzleRed||sw.green!=MTLTextureSwizzleGreen||sw.blue!=MTLTextureSwizzleBlue||sw.alpha!=MTLTextureSwizzleAlpha;
++  // fuxi round 257: bili-universal passes usage 0 (MTLTextureUsageUnknown), which the runtime takes as every usage, writes included.
++  if(swizzled && (d.usage==MTLTextureUsageUnknown || (d.usage&(MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget)))){
++   MTLTextureDescriptor *copy=[d copy];
++   copy.usage=d.usage==MTLTextureUsageUnknown?(MTLTextureUsage)(MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView)
++                                             :d.usage&~(MTLTextureUsage)(MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget);
++   static std::atomic<uint32_t> fuxiSwizzleFix{0};
++   const uint32_t k=++fuxiSwizzleFix;
++   if(k<=8||k%256==0)os_log(OS_LOG_DEFAULT,"fuxi-surftex %{public}s swizzled plane %lu: usage %lx -> %lx (#%u)",getprogname(),(unsigned long)plane,
++                            (unsigned long)d.usage,(unsigned long)copy.usage,k);
++   d=copy;
++  }
++ }
+  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+@@ -6362,7 +6611,10 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+   texture.lastSurfaceSeed=seed;texture.hasSurfaceSeed=YES;
+   nmb_texture_set_surface_seed(texture.handle,seed);
+  }
+- [texture countUse];return (id<MTLTexture>)texture;
++ if(gFuxiSurfaceProbe.load()<=120)os_log(OS_LOG_DEFAULT,"fuxi-surftex %{public}s made plane %lu desc usage %lx -> usage %lx fmt %lu %lux%lu fbonly %d",getprogname(),
++   (unsigned long)plane,(unsigned long)d.usage,(unsigned long)((id<MTLTexture>)texture).usage,(unsigned long)((id<MTLTexture>)texture).pixelFormat,
++   (unsigned long)((id<MTLTexture>)texture).width,(unsigned long)((id<MTLTexture>)texture).height,(int)((id<MTLTexture>)texture).framebufferOnly);
++[texture countUse];return (id<MTLTexture>)texture;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+@@ -6586,13 +6838,17 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d
+  if(reflection)*reflection=nil;
+  auto *p=new NBRenderDescriptor();
+  if(!renderDescriptor(d,p,error)) {
++  if([d.label isEqualToString:@"com.apple.metal.gl"])os_log(OS_LOG_DEFAULT,"fuxi-gl render descriptor refused: %{public}@",error?(*error).localizedDescription:@"?");
+   static std::atomic<int> told{0};
+   if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline descriptor refused (vertex %@, fragment %@): %@",d.vertexFunction.name,
+                                d.fragmentFunction.name,error?(*error).localizedDescription:@"?");
+   delete p;return nil;
+  }
+  std::vector<NmbBinaryArchive *> archives;
+- if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
++ if(!pipelineArchives(d.binaryArchives,archives,error)){
++  if([d.label isEqualToString:@"com.apple.metal.gl"])os_log(OS_LOG_DEFAULT,"fuxi-gl render pipeline archives refused: %{public}@",error?(*error).localizedDescription:@"?");
++  delete p;return nil;
++ }
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+  uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && (diagOn() || gPhase1Sh) && nmb_device_runtime_metrics(gDevice,cacheBefore);
+@@ -6633,6 +6889,14 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d
+   NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
+       (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
+   static std::atomic<int> told{0};
++  // fuxi round 284: OpenGL ES's pipelines (label com.apple.metal.gl) reach the console, with their vertex descriptor's first attributes.
++  static std::atomic<int> toldGL{0};
++  if([d.label isEqualToString:@"com.apple.metal.gl"] && toldGL.fetch_add(1)<16) {
++   NSMutableString *attrs=[NSMutableString string];
++   for(NSUInteger i=0;i<4;i++){MTLVertexAttributeDescriptor *a=d.vertexDescriptor.attributes[i];if(a.format)[attrs appendFormat:@" a%lu f%lu o%lu b%lu",(unsigned long)i,(unsigned long)a.format,(unsigned long)a.offset,(unsigned long)a.bufferIndex];}
++   os_log(OS_LOG_DEFAULT,"fuxi-gl render pipeline refused: %{public}@ | vert %{public}@ color0 %lu attrs%{public}@",why,d.vertexFunction.name,
++          (unsigned long)d.colorAttachments[0].pixelFormat,attrs);
++  }
+   if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
+   if(error)*error=nbError([@"render pipeline: " stringByAppendingString:why]);
+   return nil;
+@@ -6652,7 +6916,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d
+  if(!tile){if(error)*error=nbError(@"tile pipeline: foreign or missing tile function");return nil;}
+  NmbTilePipelineDescriptor p={};
+  p.tile=tile.handle;
+- for(unsigned i=0;i<8;i++)p.formats[i]=d.colorAttachments[i].pixelFormat;
++ for(unsigned i=0;i<8;i++){const uint64_t f=(uint64_t)d.colorAttachments[i].pixelFormat;p.formats[i]=isXr10Format(f)?xr10Carrier(f):f;}
+  p.samples=singleSample()?1:d.rasterSampleCount;
+  p.threadgroup_matches_tile=d.threadgroupSizeMatchesTileSize;
+  p.max_threads=d.maxTotalThreadsPerThreadgroup;
+@@ -6769,8 +7033,9 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+ }
+ static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
+ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
+-static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
+-static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
++static BOOL signedFlagArgAnswer(id,SEL cmd,NSInteger arg) {return askAnswer(cmd,(NSUInteger)arg)!=0;}
++static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
++static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
+   Dl_info caller;
+   if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
+@@ -6856,11 +7121,12 @@ static void installAnswers(Class cls) {
+    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
+    break;
+   case NMB_ANSWER_COUNT_ARG: class_addMethod(cls,sel,(IMP)countArgAnswer,"Q24@0:8Q16");break;
++  case NMB_ANSWER_FLAG_SIGNED_ARG: class_addMethod(cls,sel,(IMP)signedFlagArgAnswer,"B24@0:8q16");break;
+   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
+   }
+  }
+  if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
+-  gFamilyAnswer=(BOOL (*)(id,SEL,NSUInteger))method_getImplementation(family);
++  gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
+   method_setImplementation(family,(IMP)familyForCaller);
+  }
+  if(Method sampleCount=class_getInstanceMethod(cls,@selector(supportsTextureSampleCount:))) {
+diff --git a/README.md b/README.md
+index 6349ad1..2f668b2 100644
+--- a/README.md
++++ b/README.md
+@@ -59,3 +59,11 @@ Both accept `--source FILE` to reproduce the failure on a previous frontend.
+ Host regression tests cover descriptor-index exhaustion and retirement, completion timeouts, concurrent cache imports, cache ownership checks, heap placement, indirect declarations, texture views and heap retention behind an unsignaled event.
+ 
+ End-to-end macOS 27.3 (`26C5035r`) rendering, live window dragging, zero-copy host-import linear textures and fault-free SMMU/GPU execution have been validated on `sheng` (Adreno 740).
++
++Releasing an enqueued, uncommitted frontend command buffer discards its runtime FIFO reservation. Committed work and callbacks keep their ordering. Runtime patch 0090 covers 128 repeated reservations and an already-committed follower behind an abandoned head.
++
++Compressed sampling assets retain Metal usage metadata while omitting an unusable RenderTarget allocation flag when ShaderWrite is absent. Actual compressed attachment use is refused. Runtime patch 0091 limits Unknown compressed usage to sampling and format views; regressions cover BC1 block-byte round trips and real attachment refusal.
++
++Separate D32 and S8 attachments use a bounded per-queue D32S8 scratch with GPU plane copies. Attachment aliases sample the packed contents. Runtime patch 0092 supports depth/stencil attachment-read shadows and emits separate copy regions for each aspect. Single-sample non-layered passes without resolves are covered; depth/stencil and untouched pixels are checked by GPU-ICD regressions. This correctness series adds no performance defaults or private driver ABI.
++
++Copy pruning and same-command-buffer continuations preserve aspect, rounded regions, late StoreAction and encoder/event/commit observations. Native depth feedback is an independent opt-in comparison. Fixed-workload copy counts describe the host regression; Uke frame-time gains remain unmeasured.
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index 748f8c8..69b4212 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -35,6 +35,9 @@ pub mod archive;
+ #[path = "NativeMetalPipelines.rs"]
+ pub mod pipelines;
+ 
++#[path = "NativeMetalDepthStencil.rs"]
++pub mod depth_stencil;
++
+ #[path = "NativeMetalCapabilities.rs"]
+ pub mod capabilities;
+ 
+diff --git a/bridge/NativeMetalDepthStencil.rs b/bridge/NativeMetalDepthStencil.rs
+new file mode 100644
+index 0000000..62517ed
+--- /dev/null
++++ b/bridge/NativeMetalDepthStencil.rs
+@@ -0,0 +1,599 @@
++// SPDX-License-Identifier: MIT
++//! Separate Metal depth/stencil attachments over one Vulkan depth/stencil image.
++//! GPU plane copies preserve the original textures; no CPU mapping or format reinterpretation.
++
++use crate::resources::{Buffer, ResourceOptions};
++use crate::texture::{Texture, TextureDescriptor};
++use metal2vulkan::metal::{PixelFormat as P, TextureType, TextureUsage};
++use metal2vulkan::pipeline::RenderPipelineDescriptor;
++use metal2vulkan_runtime as rt;
++use std::sync::{Arc, Mutex};
++
++fn error(what: &'static str) -> impl FnOnce(rt::Error) -> String {
++    move |e| format!("separate depth/stencil {what}: {e:?}")
++}
++
++fn pair(depth: P, stencil: P) -> bool {
++    matches!(depth, P::Depth32Float | P::Depth32FloatStencil8)
++        && matches!(stencil, P::Stencil8 | P::X32Stencil8 | P::Depth32FloatStencil8)
++}
++
++pub fn normalize_pipeline(d: &mut RenderPipelineDescriptor) {
++    if matches!((d.depth_format, d.stencil_format), (Some(a), Some(b)) if a != b && pair(a,b)) {
++        d.depth_format = Some(P::Depth32FloatStencil8);
++        d.stencil_format = Some(P::Depth32FloatStencil8);
++    }
++}
++
++#[derive(Default)]
++pub struct Pool(Mutex<Vec<Arc<Scratch>>>);
++
++struct Scratch {
++    size: [u32; 2],
++    packed: Texture,
++    stencil_view: rt::Texture,
++    _stencil_index: crate::ownership::Reservation,
++    depth_bytes: Buffer,
++    stencil_bytes: Buffer,
++    depth_layout: rt::BufferLayout,
++    stencil_layout: rt::BufferLayout,
++}
++
++impl Scratch {
++    fn new(device: &rt::Device, size: [u32; 2]) -> Result<Self, String> {
++        let mut d = TextureDescriptor::texture_2d(P::Depth32FloatStencil8, size[0] as u64, size[1] as u64, false);
++        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW;
++        d.resource_options = ResourceOptions::private();
++        let packed = Texture::allocate(device, &d)?;
++        let index = crate::ownership::reserve(device, rt::IndexClass::Texture)?;
++        let stencil_view = (&*packed).new_texture_view(P::X32Stencil8, TextureType::Type2D, 0..1, 0..1, Some(index.index()))
++            .map_err(error("stencil view"))?;
++        let layout = |bpp: u64| rt::BufferLayout {
++            bytes_per_row: ((size[0] as u64 * bpp + 255) / 256) * 256,
++            ..rt::BufferLayout::default()
++        };
++        let depth_layout = layout(4);
++        let stencil_layout = layout(1);
++        let depth_bytes = Buffer::allocate(device, depth_layout.bytes_per_row * size[1] as u64, ResourceOptions::private(), None)?;
++        let stencil_bytes = Buffer::allocate(device, stencil_layout.bytes_per_row * size[1] as u64, ResourceOptions::private(), None)?;
++        Ok(Self { size, packed, stencil_view, _stencil_index: index,
++            depth_bytes, stencil_bytes, depth_layout, stencil_layout })
++    }
++}
++
++impl Pool {
++    fn take(&self, device: &rt::Device, size: [u32; 2]) -> Result<Arc<Scratch>, String> {
++        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(at) = cache.iter().position(|entry| entry.size == size) {
++            let entry = cache.remove(at);
++            cache.push(entry.clone());
++            return Ok(entry);
++        }
++        let entry = Arc::new(Scratch::new(device, size)?);
++        // A queue executes its command buffers in order. Reuse across its passes is safe;
++        // every recording keeps its own Arc until completion, including cache eviction.
++        if cache.len() == 2 { cache.remove(0); }
++        cache.push(entry.clone());
++        Ok(entry)
++    }
++}
++
++/// Per-command-buffer continuation. Only adjacent emulated render encoders share dirty
++/// contents. Every other encoder, event boundary and commit materializes both sources.
++#[derive(Default)]
++pub struct Session {
++    pending: Mutex<Option<Emulation>>,
++    counts: Arc<Counts>,
++}
++#[derive(Default)]
++struct Counts {
++    copies: std::sync::atomic::AtomicU64,
++    bytes: std::sync::atomic::AtomicU64,
++    reuses: std::sync::atomic::AtomicU64,
++}
++impl Session {
++    pub fn flush(&self) -> Result<(), String> {
++        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
++        if let Some(pending) = pending { pending.materialize()?; }
++        Ok(())
++    }
++    pub fn matches(&self, pass: &rt::RenderPassDescriptor, depth: &Texture, stencil: &Texture) -> bool {
++        depth.continuation_eligible() && stencil.continuation_eligible()
++            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
++                .is_some_and(|old| old.matches(pass, depth.backing_identity(), stencil.backing_identity(),
++                    [Arc::as_ptr(&depth.ownership) as usize, Arc::as_ptr(&stencil.ownership) as usize]))
++    }
++    pub fn stats(&self) -> [u64; 3] {
++        use std::sync::atomic::Ordering::Relaxed;
++        [self.counts.copies.load(Relaxed), self.counts.bytes.load(Relaxed), self.counts.reuses.load(Relaxed)]
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Rect { x: u32, y: u32, w: u32, h: u32 }
++impl Rect {
++    fn whole(size: [u32;2]) -> Self { Self {x:0,y:0,w:size[0],h:size[1]} }
++    fn outside(self, size: [u32;2]) -> Vec<Self> {
++        let mut out=Vec::new();
++        if self.w<size[0] { out.push(Self {x:self.w,y:0,w:size[0]-self.w,h:self.h}); }
++        if self.h<size[1] { out.push(Self {x:0,y:self.h,w:size[0],h:size[1]-self.h}); }
++        out
++    }
++    fn covers(self, other: Self) -> bool {
++        self.x<=other.x && self.y<=other.y && self.x+self.w>=other.x+other.w && self.y+self.h>=other.y+other.h
++    }
++}
++fn dirty_add(list: &mut Vec<Rect>, rect: Rect) {
++    if list.iter().any(|r| r.covers(rect)) { return; }
++    list.retain(|r| !rect.covers(*r));
++    list.push(rect);
++}
++fn kept(action: rt::StoreAction) -> bool { !matches!(action,rt::StoreAction::DontCare) }
++fn prune_enabled() -> bool {
++    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *VALUE.get_or_init(|| std::env::var("NATIVE_METAL_DS_PRUNE").as_deref()!=Ok("0"))
++}
++fn continuation_enabled() -> bool {
++    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *VALUE.get_or_init(|| std::env::var("NATIVE_METAL_DS_CONTINUE").as_deref()!=Ok("0"))
++}
++
++pub struct Emulation {
++    command: rt::CommandBuffer,
++    scratch: Arc<Scratch>,
++    depth: rt::Texture,
++    stencil: rt::Texture,
++    depth_place: rt::TexturePlace,
++    stencil_place: rt::TexturePlace,
++    depth_identity: usize,
++    stencil_identity: usize,
++    source_views: [usize;2],
++    reach: [u32; 3],
++    stores: [bool;2],
++    dirty: [Vec<Rect>;2],
++    session: Option<Arc<Session>>,
++    counts: Arc<Counts>,
++    // Keep consumer backing and descriptor indices alive along with the runtime textures.
++    _source_owners: Vec<crate::ownership::Owner>,
++}
++
++impl Emulation {
++    /// Standalone path for callers without an ordered continuation owner.
++    pub fn prepare(pool: &Pool, device: &rt::Device, command: &rt::CommandBuffer,
++        pass: &mut rt::RenderPassDescriptor, depth_identity: usize, stencil_identity: usize,
++    ) -> Result<Self, String> {
++        Self::prepare_inner(pool,device,command,pass,depth_identity,stencil_identity,[0;2],None,Vec::new())
++    }
++    pub fn prepare_cached(pool: &Pool, device: &rt::Device, command: &rt::CommandBuffer,
++        pass: &mut rt::RenderPassDescriptor, depth: &Texture, stencil: &Texture, session: &Arc<Session>,
++    ) -> Result<Self,String> {
++        let enabled=continuation_enabled()
++            && depth.continuation_eligible() && stencil.continuation_eligible();
++        if !enabled { session.flush()?; }
++        let mut emulation=Self::prepare_inner(pool,device,command,pass,depth.backing_identity(),stencil.backing_identity(),
++            [Arc::as_ptr(&depth.ownership) as usize,Arc::as_ptr(&stencil.ownership) as usize],Some(session.clone()),vec![Arc::new(depth.clone()),Arc::new(stencil.clone())])?;
++        if !enabled { emulation.session=None; }
++        Ok(emulation)
++    }
++    fn matches(&self, pass:&rt::RenderPassDescriptor, depth:usize, stencil:usize, views:[usize;2])->bool {
++        let Some(d)=&pass.depth_attachment.texture else{return false};
++        let Some(s)=&pass.stencil_attachment.texture else{return false};
++        views==self.source_views && depth==self.depth_identity && stencil==self.stencil_identity
++            && pass.depth_attachment.level==self.depth_place.level && pass.depth_attachment.slice==self.depth_place.slice
++            && pass.stencil_attachment.level==self.stencil_place.level && pass.stencil_attachment.slice==self.stencil_place.slice
++            && d.descriptor()==self.depth.descriptor() && s.descriptor()==self.stencil.descriptor()
++            && pass.render_target_array_length<=1 && pass.depth_attachment.resolve_texture.is_none()
++            && pass.stencil_attachment.resolve_texture.is_none()
++    }
++    fn prepare_inner(pool: &Pool, device: &rt::Device, command: &rt::CommandBuffer,
++        pass: &mut rt::RenderPassDescriptor, depth_identity: usize, stencil_identity: usize,
++        source_views:[usize;2], session: Option<Arc<Session>>, source_owners:Vec<crate::ownership::Owner>,
++    ) -> Result<Self,String> {
++        let depth = pass.depth_attachment.texture.as_ref().ok_or("missing separate depth")?.clone();
++        let stencil = pass.stencil_attachment.texture.as_ref().ok_or("missing separate stencil")?.clone();
++        let (d, s) = (depth.descriptor(), stencil.descriptor());
++        if !pair(d.pixel_format, s.pixel_format) {
++            return Err(format!("separate depth/stencil formats {:?}/{:?} are not implemented", d.pixel_format, s.pixel_format));
++        }
++        if d.sample_count != 1 || s.sample_count != 1 || pass.render_target_array_length > 1
++            || d.texture_type == TextureType::Type3D || s.texture_type == TextureType::Type3D
++            || pass.depth_attachment.resolve_texture.is_some() || pass.stencil_attachment.resolve_texture.is_some() {
++            return Err("separate depth/stencil requires single-sample, non-layered attachments without resolves".into());
++        }
++        let level_size = |t: &rt::Texture, level: u32| {
++            let d = t.descriptor();
++            [d.width.checked_shr(level).unwrap_or(0).max(1), d.height.checked_shr(level).unwrap_or(0).max(1)]
++        };
++        let ds = level_size(&depth, pass.depth_attachment.level);
++        let ss = level_size(&stencil, pass.stencil_attachment.level);
++        let size = [ds[0].min(ss[0]), ds[1].min(ss[1])];
++        let mut least = size;
++        for color in &pass.color_attachments {
++            if let Some(t) = &color.texture {
++                let own = level_size(t, color.level);
++                least = [least[0].min(own[0]), least[1].min(own[1])];
++            }
++        }
++        let area = [if pass.render_target_width == 0 { least[0] } else { least[0].min(pass.render_target_width) },
++                    if pass.render_target_height == 0 { least[1] } else { least[1].min(pass.render_target_height) }];
++        let reach = [((area[0] + 31) / 32 * 32).min(least[0]),
++                     ((area[1] + 31) / 32 * 32).min(least[1]), 1];
++        let previous=session.as_ref().and_then(|s|s.pending.lock().unwrap_or_else(|e|e.into_inner()).take());
++        let (scratch,dirty,reused)=if let Some(old)=previous {
++            if old.matches(pass,depth_identity,stencil_identity,source_views) {
++                (old.scratch,old.dirty,true)
++            } else {old.materialize()?; (pool.take(device,size)?,Default::default(),false)}
++        } else {(pool.take(device,size)?,Default::default(),false)};
++        let counts=session.as_ref().map(|s|s.counts.clone()).unwrap_or_default();
++        let depth_place = rt::TexturePlace { level: pass.depth_attachment.level, slice: pass.depth_attachment.slice, ..Default::default() };
++        let stencil_place = rt::TexturePlace { level: pass.stencil_attachment.level, slice: pass.stencil_attachment.slice, ..Default::default() };
++        let this = Self { command: command.clone(), scratch, depth, stencil, depth_place, stencil_place,
++            depth_identity, stencil_identity, source_views, reach,stores:[kept(pass.depth_attachment.store_action),kept(pass.stencil_attachment.store_action)],
++            dirty,session,counts,_source_owners:source_owners };
++        let clipped=Rect::whole([reach[0],reach[1]]);
++        if reused {this.counts.reuses.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
++        else {
++            let prune=prune_enabled();
++            for (aspect,load) in [pass.depth_attachment.load_action,pass.stencil_attachment.load_action].into_iter().enumerate() {
++                let regions=if prune && !matches!(load,rt::LoadAction::Load) {clipped.outside(size)}
++                    else {vec![Rect::whole(size)]};
++                for rect in regions {this.copy_plane(aspect,false,rect)?;}
++            }
++        }
++        pass.depth_attachment.texture = Some((*this.scratch.packed).clone());
++        pass.stencil_attachment.texture = Some((*this.scratch.packed).clone());
++        pass.depth_attachment.level = 0; pass.depth_attachment.slice = 0;
++        pass.stencil_attachment.level = 0; pass.stencil_attachment.slice = 0;
++        Ok(this)
++    }
++
++    pub fn owner(&self) -> crate::ownership::Owner { self.scratch.clone() }
++    pub fn set_store(&mut self, aspect:usize, action:rt::StoreAction) {self.stores[aspect]=kept(action);}
++    pub fn redirected(&self, texture: &Texture) -> Result<Option<&rt::Texture>, String> {
++        let identity = texture.backing_identity();
++        if identity != self.depth_identity && identity != self.stencil_identity { return Ok(None); }
++        if texture.texture_type() != TextureType::Type2D || texture.mipmap_level_count() != 1
++            || texture.array_length() != 1 || texture.width() != self.scratch.size[0] as u64
++            || texture.height() != self.scratch.size[1] as u64 {
++            return Err("separate depth/stencil attachment feedback view range is not implemented".into());
++        }
++        Ok(Some(if matches!(texture.pixel_format(), P::Stencil8 | P::X32Stencil8) {
++            &self.scratch.stencil_view
++        } else { &self.scratch.packed }))
++    }
++    fn copy_plane(&self,aspect:usize,back:bool,rect:Rect)->Result<(),String> {
++        let (original,place,bytes,layout,option,bpp)=if aspect==0 {
++            (&self.depth,self.depth_place,&self.scratch.depth_bytes,self.scratch.depth_layout,rt::BlitOption::DepthFromDepthStencil,4)
++        } else {(&self.stencil,self.stencil_place,&self.scratch.stencil_bytes,self.scratch.stencil_layout,rt::BlitOption::StencilFromDepthStencil,1)};
++        let mut at=place;at.origin=[rect.x,rect.y,0];
++        let zero=rt::TexturePlace {origin:[rect.x,rect.y,0],..Default::default()};
++        let packed=&*self.scratch.packed;
++        let (source,from,destination,to)=if back {(packed,zero,original,at)} else {(original,at,packed,zero)};
++        let mut blit=self.command.blit_command_encoder().map_err(error("blit"))?;
++        let size=[rect.w,rect.h,1];
++        blit.copy_from_texture_to_buffer_with_options(source,from,size,bytes,layout,option).map_err(error("read plane"))?;
++        blit.copy_from_buffer_with_options(bytes,layout,size,destination,to,option).map_err(error("write plane"))?;
++        blit.end_encoding();
++        self.counts.copies.fetch_add(2,std::sync::atomic::Ordering::Relaxed);
++        self.counts.bytes.fetch_add(rect.w as u64*rect.h as u64*bpp*2,std::sync::atomic::Ordering::Relaxed);
++        Ok(())
++    }
++    fn materialize(&self)->Result<(),String> {
++        for (aspect,list) in self.dirty.iter().enumerate() {
++            for &rect in list {self.copy_plane(aspect,true,rect)?;}
++        }
++        Ok(())
++    }
++    pub fn finish(mut self) -> Result<(), String> {
++        let prune=prune_enabled();
++        for aspect in 0..2 {
++            if self.stores[aspect] || !prune {dirty_add(&mut self.dirty[aspect],Rect::whole([self.reach[0],self.reach[1]]));}
++        }
++        if let Some(session)=self.session.take() {
++            let previous=session.pending.lock().unwrap_or_else(|e|e.into_inner()).replace(self);
++            if let Some(previous)=previous {previous.materialize()?;}
++            Ok(())
++        } else {self.materialize()}
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn only_compatible_depth_stencil_pairs_are_normalized() {
++        assert!(pair(P::Depth32Float, P::Stencil8));
++        assert!(pair(P::Depth32FloatStencil8, P::X32Stencil8));
++        assert!(!pair(P::Depth16Unorm, P::Stencil8));
++        assert!(!pair(P::RGBA8Unorm, P::Stencil8));
++        let library = crate::library::Library::from_air(crate::FIXTURE_AIR).unwrap();
++        let vertex = library.new_function_with_name("colored_vertex").unwrap();
++        let mut d = RenderPipelineDescriptor::new(metal2vulkan::pipeline::StageSource::Function(vertex.function_descriptor()));
++        d.depth_format = Some(P::Depth32Float);
++        d.stencil_format = Some(P::Stencil8);
++        normalize_pipeline(&mut d);
++        assert_eq!((d.depth_format, d.stencil_format), (Some(P::Depth32FloatStencil8), Some(P::Depth32FloatStencil8)));
++    }
++
++    #[test]
++    #[ignore = "requires a real Vulkan device; set VK_DRIVER_FILES for a CPU ICD"]
++    fn gpu_separate_planes_preserve_load_store_render_band_and_draw_results() {
++        use metal2vulkan::pipeline::{ColorAttachmentDescriptor, StageSource};
++        use std::ffi::CString;
++        let cache = std::env::temp_dir().join(format!("nmb-depth-stencil-{}", std::process::id()));
++        std::fs::create_dir_all(&cache).unwrap();
++        let (device, registry) = crate::open(c"libvulkan.so.1", &CString::new(cache.to_str().unwrap()).unwrap()).unwrap();
++        let make = |format| {
++            let mut d = TextureDescriptor::texture_2d(format, 64, 48, false);
++            d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++            d.resource_options = ResourceOptions::private();
++            Texture::allocate(&device, &d).unwrap()
++        };
++        let depth = make(P::Depth32Float);
++        let stencil = make(P::Stencil8);
++        let color = make(P::RGBA8Unorm);
++        let queue = device.new_command_queue(64).unwrap();
++        let pool = Pool::default();
++        let command = queue.command_buffer().unwrap();
++        let mut pass = rt::RenderPassDescriptor::default();
++        pass.depth_attachment.store_action=rt::StoreAction::Store;
++        pass.stencil_attachment.store_action=rt::StoreAction::Store;
++        pass.depth_attachment.texture = Some((*depth).clone());
++        pass.depth_attachment.store_action = rt::StoreAction::Store;
++        pass.depth_attachment.load_action = rt::LoadAction::Clear;
++        pass.depth_attachment.clear_depth = 0.25;
++        command.render_command_encoder(&pass).unwrap().end_encoding();
++        pass.depth_attachment.texture = None;
++        pass.stencil_attachment.texture = Some((*stencil).clone());
++        pass.stencil_attachment.store_action = rt::StoreAction::Store;
++        pass.stencil_attachment.load_action = rt::LoadAction::Clear;
++        pass.stencil_attachment.clear_stencil = 0x15;
++        command.render_command_encoder(&pass).unwrap().end_encoding();
++        pass.depth_attachment.texture = Some((*depth).clone());
++        pass.depth_attachment.load_action = rt::LoadAction::Load;
++        pass.stencil_attachment.clear_stencil = 0x5a;
++        pass.render_target_width = 17;
++        pass.render_target_height = 7;
++        let emulation = Emulation::prepare(&pool, &device, &command, &mut pass,
++            depth.backing_identity(), stencil.backing_identity()).unwrap();
++        assert_eq!(emulation.redirected(&depth).unwrap().unwrap().descriptor().pixel_format, P::Depth32FloatStencil8);
++        assert_eq!(emulation.redirected(&stencil).unwrap().unwrap().descriptor().pixel_format, P::X32Stencil8);
++        assert!(emulation.redirected(&color).unwrap().is_none());
++        let owner = emulation.owner();
++        command.add_completed_handler(move |_| drop(owner)).unwrap();
++        command.render_command_encoder(&pass).unwrap().end_encoding();
++        emulation.finish().unwrap();
++        let depth_read = Buffer::allocate(&device, 256*48, ResourceOptions::shared(), None).unwrap();
++        let stencil_read = Buffer::allocate(&device, 256*48, ResourceOptions::shared(), None).unwrap();
++        let read = |command: &rt::CommandBuffer| {
++            let mut blit = command.blit_command_encoder().unwrap();
++            let layout = rt::BufferLayout { bytes_per_row: 256, ..Default::default() };
++            blit.copy_from_texture_to_buffer(&depth, Default::default(), [64,48,1], &depth_read, layout).unwrap();
++            blit.copy_from_texture_to_buffer(&stencil, Default::default(), [64,48,1], &stencil_read, layout).unwrap();
++            blit.end_encoding();
++        };
++        read(&command);
++        crate::finish(&command, &queue, vec![depth_read.ownership.clone(), stencil_read.ownership.clone()]).unwrap();
++        let inspect = |drawn: bool| {
++            // Completed shared buffers hold at least the declared 256-byte row pitch.
++            let db = unsafe { std::slice::from_raw_parts(depth_read.contents().unwrap().as_ptr(), 256*48) };
++            let sb = unsafe { std::slice::from_raw_parts(stencil_read.contents().unwrap().as_ptr(), 256*48) };
++            for y in 0..48 {
++                for x in 0..64 {
++                    let at = y*256+x*4;
++                    let got = f32::from_le_bytes(db[at..at+4].try_into().unwrap());
++                    let expected = if drawn && x < 32 && y < 24 { 0.0f32 } else { 0.25f32 };
++                    assert_eq!(got.to_bits(), expected.to_bits(), "depth {x},{y}");
++                    let expected = if drawn && x < 32 && y < 24 { 0x7d }
++                        else if x < 32 && y < 32 { 0x5a } else { 0x15 };
++                    assert_eq!(sb[y*256+x], expected, "stencil {x},{y}");
++                }
++            }
++        };
++        inspect(false);
++
++        let library = crate::library::Library::from_air(crate::FIXTURE_AIR).unwrap();
++        let vertex = library.new_function_with_name("colored_vertex").unwrap();
++        let fragment = library.new_function_with_name("colored_fragment").unwrap();
++        let mut pd = RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
++        pd.fragment = Some(StageSource::Function(fragment.function_descriptor()));
++        pd.color_attachments[0] = Some(ColorAttachmentDescriptor::new(P::RGBA8Unorm));
++        pd.depth_format = Some(P::Depth32Float); pd.stencil_format = Some(P::Stencil8);
++        normalize_pipeline(&mut pd);
++        let pipeline = crate::pipelines::render(&device, &pd).unwrap();
++        let positions: [[f32;2];6] = [[-1.,1.],[0.,1.],[-1.,0.],[0.,1.],[0.,0.],[-1.,0.]];
++        let positions: Vec<u8> = positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
++        let colors: Vec<u8> = (0..6).flat_map(|_| [1.0f32,0.2,0.,1.]).flat_map(|v| v.to_le_bytes()).collect();
++        let positions = Buffer::allocate(&device, positions.len() as u64, ResourceOptions::shared(), Some(&positions)).unwrap();
++        let colors = Buffer::allocate(&device, colors.len() as u64, ResourceOptions::shared(), Some(&colors)).unwrap();
++        let mut state = rt::DepthStencilDescriptor::default();
++        state.depth_compare_function = rt::CompareFunction::Always; state.depth_write_enabled = true;
++        state.front_face_stencil.depth_stencil_pass_operation = rt::StencilOperation::Replace;
++        state.back_face_stencil.depth_stencil_pass_operation = rt::StencilOperation::Replace;
++        let state = device.new_depth_stencil_state(&state);
++        let command = queue.command_buffer().unwrap();
++        pass.depth_attachment.texture = Some((*depth).clone());
++        pass.stencil_attachment.texture = Some((*stencil).clone());
++        pass.stencil_attachment.load_action = rt::LoadAction::Load;
++        pass.render_target_width = 0; pass.render_target_height = 0;
++        pass.color_attachments[0].texture = Some((*color).clone());
++        pass.color_attachments[0].load_action = rt::LoadAction::Clear;
++        let emulation = Emulation::prepare(&pool, &device, &command, &mut pass,
++            depth.backing_identity(), stencil.backing_identity()).unwrap();
++        let owner = emulation.owner();command.add_completed_handler(move |_| drop(owner)).unwrap();
++        let mut encoder = command.render_command_encoder(&pass).unwrap();
++        encoder.set_render_pipeline_state(&pipeline).unwrap();
++        encoder.set_depth_stencil_state(Some(&state)).unwrap();
++        encoder.set_stencil_front_back_reference_value(0x7d,0x7d);
++        encoder.set_vertex_buffer(Some(&positions),0,0).unwrap();
++        encoder.set_vertex_buffer(Some(&colors),0,1).unwrap();
++        encoder.draw_primitives(rt::PrimitiveType::Triangle,0,6,1,0).unwrap();
++        encoder.end_encoding();emulation.finish().unwrap();read(&command);
++        crate::finish(&command, &queue, vec![positions.ownership.clone(),colors.ownership.clone(),
++            pipeline.ownership.clone(),depth_read.ownership.clone(),stencil_read.ownership.clone()]).unwrap();
++        inspect(true);
++        // Compare clear reads and cross-pixel reads after an attachment-writing draw.
++        let fixture=cache.join("stencil-feedback.ll");
++        std::fs::write(&fixture,include_str!("fixtures/stencil-feedback.ll")).unwrap();
++        let air=cache.join("stencil-feedback.air");
++        assert!(std::process::Command::new("llvm-as").arg(&fixture).arg("-o").arg(&air).status().unwrap().success());
++        let stencil_library=crate::library::Library::from_air(&std::fs::read(air).unwrap()).unwrap();
++        for stencil_feedback in [false,true] {
++        let fragment = if stencil_feedback {stencil_library.new_function_with_name("stencil_feedback")} else {library.new_function_with_name("first_texel_fragment")}.unwrap();
++        let mut reading = pd.clone();
++        reading.fragment = Some(StageSource::Function(fragment.function_descriptor()));
++        let reading = crate::pipelines::render(&device, &reading).unwrap();
++        let mut writing = pd.clone();
++        writing.color_attachments[0].as_mut().unwrap().write_mask = metal2vulkan::metal::ColorWriteMask::empty();
++        let writing = crate::pipelines::render(&device, &writing).unwrap();
++        let zero_colors = Buffer::allocate(&device, 6*16, ResourceOptions::shared(), Some(&[0;6*16])).unwrap();
++        let color_read = Buffer::allocate(&device, 64*48*4, ResourceOptions::shared(), None).unwrap();
++        let before_feedback = device.counters().metrics();
++        let command = queue.command_buffer().unwrap();
++        pass.depth_attachment.texture = Some((*depth).clone());
++        pass.stencil_attachment.texture = Some((*stencil).clone());
++        pass.depth_attachment.load_action = rt::LoadAction::Clear;
++        pass.depth_attachment.clear_depth = 0.5;
++        pass.stencil_attachment.load_action = rt::LoadAction::Clear;
++        pass.stencil_attachment.clear_stencil = 0x65;
++        let emulation = Emulation::prepare(&pool, &device, &command, &mut pass,
++            depth.backing_identity(), stencil.backing_identity()).unwrap();
++        let owner = emulation.owner();command.add_completed_handler(move |_| drop(owner)).unwrap();
++        let sampled = emulation.redirected(if stencil_feedback {&stencil}else{&depth}).unwrap().unwrap();
++        let mut encoder = command.render_command_encoder(&pass).unwrap();
++        encoder.set_render_pipeline_state(&reading).unwrap();
++        encoder.set_vertex_buffer(Some(&positions),0,0).unwrap();
++        encoder.set_vertex_buffer(Some(&zero_colors),0,1).unwrap();
++        encoder.set_fragment_texture(Some(sampled),0).unwrap();
++        encoder.set_scissor_rect(rt::ScissorRect {x:0,y:0,width:16,height:48});
++        encoder.draw_primitives(rt::PrimitiveType::Triangle,0,6,1,0).unwrap();
++        encoder.set_render_pipeline_state(&writing).unwrap();
++        encoder.set_depth_stencil_state(Some(&state)).unwrap();
++        encoder.set_stencil_front_back_reference_value(0x7d,0x7d);
++        encoder.draw_primitives(rt::PrimitiveType::Triangle,0,6,1,0).unwrap();
++        encoder.memory_barrier().unwrap();
++        encoder.set_render_pipeline_state(&reading).unwrap();
++        encoder.set_depth_stencil_state(None).unwrap();
++        encoder.set_scissor_rect(rt::ScissorRect {x:16,y:0,width:48,height:48});
++        encoder.draw_primitives(rt::PrimitiveType::Triangle,0,6,1,0).unwrap();
++        encoder.end_encoding();emulation.finish().unwrap();
++        let mut blit = command.blit_command_encoder().unwrap();
++        blit.copy_from_texture_to_buffer(&color, Default::default(), [64,48,1], &color_read,
++            rt::BufferLayout {bytes_per_row:256,..Default::default()}).unwrap();
++        blit.end_encoding();
++        crate::finish(&command,&queue,vec![reading.ownership.clone(),writing.ownership.clone(),
++            positions.ownership.clone(),zero_colors.ownership.clone(),color_read.ownership.clone()]).unwrap();
++        let bytes = unsafe {std::slice::from_raw_parts(color_read.contents().unwrap().as_ptr(),64*48*4)};
++        for y in 0..24 { for x in 0..32 {
++            let at=(y*64+x)*4;
++            let expected=if stencil_feedback {if x<16 {0x65u8}else{0x7d}} else {if x<16 {128u8} else {0}};
++            assert!((bytes[at] as i16-expected as i16).abs()<=1,"depth sample {x},{y}: {}",bytes[at]);
++        }}
++        let after_feedback = device.counters().metrics();
++        use sha2::Digest;
++        let pixel_hash=sha2::Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
++        println!("DS_FEEDBACK stencil={} native={} copies={} bytes={} barriers={} gpu_ns={} sha256={}",
++            stencil_feedback, std::env::var("NATIVE_METAL_DS_FEEDBACK").unwrap_or_else(|_| "0".into()),
++            after_feedback.attachment_read_copies-before_feedback.attachment_read_copies,
++            after_feedback.attachment_read_copy_bytes-before_feedback.attachment_read_copy_bytes,
++            after_feedback.barriers-before_feedback.barriers,
++            command.gpu_end_time().saturating_sub(command.gpu_start_time()),pixel_hash);
++        }
++        drop((pass, pool, depth, stencil, color, depth_read, stencil_read, queue, registry, device));
++        let _ = std::fs::remove_dir_all(cache);
++    }
++    #[test]
++    #[ignore = "requires real Vulkan; checks copies and exact plane bytes"]
++    fn gpu_continuations_prune_actions_preserve_regions_and_flush_observers() {
++        let cache=std::env::temp_dir().join(format!("nmb-ds-continue-{}",std::process::id()));
++        std::fs::create_dir_all(&cache).unwrap();
++        let (device,registry)=crate::open(c"libvulkan.so.1",&std::ffi::CString::new(cache.to_str().unwrap()).unwrap()).unwrap();
++        let make=|format| {
++            let mut d=TextureDescriptor::texture_2d(format,64,48,false);
++            d.resource_options=ResourceOptions::private();
++            d.usage=TextureUsage::RENDER_TARGET|TextureUsage::SHADER_READ|TextureUsage::PIXEL_FORMAT_VIEW;
++            Texture::allocate(&device,&d).unwrap()
++        };
++        let depth=make(P::Depth32Float);let stencil=make(P::Stencil8);let other=make(P::Stencil8);
++        let queue=device.new_command_queue(64).unwrap();let pool=Pool::default();
++        let read_depth=Buffer::allocate(&device,256*48,ResourceOptions::shared(),None).unwrap();
++        let read_stencil=Buffer::allocate(&device,256*48,ResourceOptions::shared(),None).unwrap();
++        let sources=|load,store| {
++            let mut p=rt::RenderPassDescriptor::default();
++            p.depth_attachment.texture=Some((*depth).clone());p.stencil_attachment.texture=Some((*stencil).clone());
++            p.depth_attachment.load_action=load;p.stencil_attachment.load_action=load;
++            p.depth_attachment.store_action=store;p.stencil_attachment.store_action=store;
++            p.depth_attachment.clear_depth=0.25;p.stencil_attachment.clear_stencil=0x15;p
++        };
++        // Several adjacent Store->Load passes: first full clear needs no old pixels,
++        // subsequent passes need no unpack/repack. Materialize once for the observer.
++        let command=queue.command_buffer().unwrap();let session=Arc::new(Session::default());
++        for i in 0..4 {
++            let mut pass=sources(if i==0 {rt::LoadAction::Clear}else{rt::LoadAction::Load},rt::StoreAction::Store);
++            let emu=Emulation::prepare_cached(&pool,&device,&command,&mut pass,&depth,&stencil,&session).unwrap();
++            let owner=emu.owner();command.add_completed_handler(move |_|drop(owner)).unwrap();
++            command.render_command_encoder(&pass).unwrap().end_encoding();emu.finish().unwrap();
++        }
++        let depth_view=depth.new_texture_view(P::Depth32Float).unwrap();
++        let candidate=sources(rt::LoadAction::Load,rt::StoreAction::Store);
++        assert!(!session.matches(&candidate,&depth_view,&stencil),"a distinct view cannot reuse a pending subresource");
++        assert_eq!(session.stats(),[0,0,3]);
++        session.flush().unwrap();assert_eq!(session.stats(),[4,64*48*5*2,3]);
++        let read=|command:&rt::CommandBuffer| {
++            let mut b=command.blit_command_encoder().unwrap();let layout=rt::BufferLayout {bytes_per_row:256,..Default::default()};
++            b.copy_from_texture_to_buffer(&depth,Default::default(),[64,48,1],&read_depth,layout).unwrap();
++            b.copy_from_texture_to_buffer(&stencil,Default::default(),[64,48,1],&read_stencil,layout).unwrap();b.end_encoding();
++        };
++        read(&command);crate::finish(&command,&queue,vec![read_depth.ownership.clone(),read_stencil.ownership.clone()]).unwrap();
++        let inspect=|partial:bool| {
++            let db=unsafe{std::slice::from_raw_parts(read_depth.contents().unwrap().as_ptr(),256*48)};
++            let sb=unsafe{std::slice::from_raw_parts(read_stencil.contents().unwrap().as_ptr(),256*48)};
++            for y in 0..48 {for x in 0..64 {
++                let in_band=partial && x<32 && y<32;
++                let z=if in_band{0.75f32}else{0.25};let st=if in_band{0x62}else{0x15};
++                let at=y*256+x*4;assert_eq!(&db[at..at+4],&z.to_le_bytes(),"depth {x},{y}");
++                assert_eq!(sb[y*256+x],st,"stencil {x},{y}");
++            }}
++        };
++        inspect(false);
++        // A partially cleared area copies only the surrounding two rectangles. They
++        // must also be valid if a later shader samples outside the render band.
++        let command=queue.command_buffer().unwrap();let session=Arc::new(Session::default());
++        let mut pass=sources(rt::LoadAction::Clear,rt::StoreAction::Store);
++        pass.depth_attachment.clear_depth=0.75;pass.stencil_attachment.clear_stencil=0x62;
++        pass.render_target_width=17;pass.render_target_height=7;
++        let emu=Emulation::prepare_cached(&pool,&device,&command,&mut pass,&depth,&stencil,&session).unwrap();
++        let owner=emu.owner();command.add_completed_handler(move |_|drop(owner)).unwrap();
++        command.render_command_encoder(&pass).unwrap().end_encoding();emu.finish().unwrap();session.flush().unwrap();
++        read(&command);crate::finish(&command,&queue,vec![read_depth.ownership.clone(),read_stencil.ownership.clone()]).unwrap();inspect(true);
++        // Both aspects of a full Clear/DontCare pass need zero transfers.
++        let command=queue.command_buffer().unwrap();let session=Arc::new(Session::default());
++        let mut pass=sources(rt::LoadAction::Clear,rt::StoreAction::DontCare);
++        let emu=Emulation::prepare_cached(&pool,&device,&command,&mut pass,&depth,&stencil,&session).unwrap();
++        let owner=emu.owner();command.add_completed_handler(move |_|drop(owner)).unwrap();
++        command.render_command_encoder(&pass).unwrap().end_encoding();emu.finish().unwrap();session.flush().unwrap();
++        assert_eq!(session.stats(),[0,0,0]);crate::finish(&command,&queue,vec![]).unwrap();
++        // A late StoreActionUnknown -> Store only keeps depth; template is discarded.
++        let command=queue.command_buffer().unwrap();let session=Arc::new(Session::default());
++        let mut pass=sources(rt::LoadAction::Clear,rt::StoreAction::Unknown);
++        let mut emu=Emulation::prepare_cached(&pool,&device,&command,&mut pass,&depth,&stencil,&session).unwrap();
++        let owner=emu.owner();command.add_completed_handler(move |_|drop(owner)).unwrap();
++        let mut encoder=command.render_command_encoder(&pass).unwrap();
++        encoder.set_depth_store_action(rt::StoreAction::Store).unwrap();emu.set_store(0,rt::StoreAction::Store);
++        encoder.set_stencil_store_action(rt::StoreAction::DontCare).unwrap();emu.set_store(1,rt::StoreAction::DontCare);
++        encoder.end_encoding();emu.finish().unwrap();session.flush().unwrap();assert_eq!(session.stats()[0],2);
++        crate::finish(&command,&queue,vec![]).unwrap();
++        // Changing partner forces a flush before reusing same-size scratch storage.
++        let command=queue.command_buffer().unwrap();let session=Arc::new(Session::default());
++        let mut pass=sources(rt::LoadAction::Clear,rt::StoreAction::Store);
++        let emu=Emulation::prepare_cached(&pool,&device,&command,&mut pass,&depth,&stencil,&session).unwrap();
++        let owner=emu.owner();command.add_completed_handler(move |_|drop(owner)).unwrap();
++        command.render_command_encoder(&pass).unwrap().end_encoding();emu.finish().unwrap();
++        let mut changed=sources(rt::LoadAction::Load,rt::StoreAction::Store);changed.stencil_attachment.texture=Some((*other).clone());
++        assert!(!session.matches(&changed,&depth,&other));session.flush().unwrap();assert_eq!(session.stats()[0],4);
++        crate::finish(&command,&queue,vec![]).unwrap();
++        drop((command,pass,changed,session,pool,queue,depth,stencil,other,read_depth,read_stencil,registry,device));
++        let _=std::fs::remove_dir_all(cache);
++    }
++
++}
+diff --git a/bridge/NativeMetalLibrary.rs b/bridge/NativeMetalLibrary.rs
+index 6c2533d..00ef2b1 100644
+--- a/bridge/NativeMetalLibrary.rs
++++ b/bridge/NativeMetalLibrary.rs
+@@ -7,7 +7,6 @@ use metal2vulkan::library::{FunctionConstantValues, Library as AirLibrary};
+ use metal2vulkan::metal::{FunctionType, PatchType};
+ use metal2vulkan::pipeline::{FunctionDescriptor, LinkedFunction};
+ use metal2vulkan::reflection::{Attribute, FunctionConstant, FunctionProperties};
+-use std::collections::BTreeMap;
+ use std::sync::OnceLock;
+ 
+ pub struct Library(AirLibrary);
+@@ -49,6 +48,7 @@ pub struct Function {
+     descriptor: FunctionDescriptor,
+     linked_name: Option<String>,
+     properties: OnceLock<Result<FunctionProperties, Error>>,
++    constants: OnceLock<Result<Box<[(String, FunctionConstant)]>, Error>>,
+ }
+ 
+ impl Function {
+@@ -57,6 +57,7 @@ impl Function {
+             descriptor: FunctionDescriptor::new(function),
+             linked_name: None,
+             properties: OnceLock::new(),
++            constants: OnceLock::new(),
+         }
+     }
+ 
+@@ -113,13 +114,17 @@ impl Function {
+             .map(|p| p.stage_input_attributes().map(<[Attribute]>::to_vec))
+     }
+ 
+-    pub fn function_constants_dictionary(
+-        &self,
+-    ) -> Result<BTreeMap<String, FunctionConstant>, Error> {
++    /// The bridge reads count, name size and value separately for the same immutable AIR.
++    pub fn function_constants_dictionary(&self) -> Result<&[(String, FunctionConstant)], Error> {
+         if self.descriptor.specialized {
+-            Ok(BTreeMap::new())
+-        } else {
+-            self.descriptor.function.function_constants_dictionary()
++            return Ok(&[]);
+         }
++        self.constants
++            .get_or_init(|| {
++                self.descriptor.function.function_constants_dictionary()
++                    .map(|constants| constants.into_iter().collect())
++            })
++            .as_deref()
++            .map_err(Clone::clone)
+     }
+ }
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 7e574d3..086bf26 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -153,7 +153,7 @@ size_t nmb_last_warning(char *out, size_t size);
+ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
+ /* Device queries the runtime answers by Metal selector: Apple's private counts and flags where the device has an answer of its own,
+  * and the public queries. A selector's kind says its result and argument. */
+-enum {NMB_ANSWER_COUNT = 0, NMB_ANSWER_FLAG = 1, NMB_ANSWER_COUNT_ARG = 2, NMB_ANSWER_FLAG_ARG = 3};
++enum {NMB_ANSWER_COUNT = 0, NMB_ANSWER_FLAG = 1, NMB_ANSWER_COUNT_ARG = 2, NMB_ANSWER_FLAG_ARG = 3, NMB_ANSWER_FLAG_SIGNED_ARG = 4};
+ const char *nmb_device_answer_selector(size_t index, uint32_t *kind /* NMB_ANSWER_* */); /* NULL past the last */
+ bool nmb_device_answer(const NmbDevice *, const char *selector, uint64_t arg, uint64_t *out); /* false: no answer, nmb_last_error says why */
+ size_t nmb_device_vendor_name(const NmbDevice *, char *out, size_t size);
+@@ -498,6 +498,7 @@ bool nmb_blit_texture_to_buffer_options(NmbEncoder *, NmbTexture *source, uint64
+                                         uint64_t bytes_per_image, uint64_t options);
+ bool nmb_blit_generate_mipmaps(NmbEncoder *, NmbTexture *);
+ uint64_t nmb_command_buffer_diagnostic_id(const NmbCommandBuffer *buffer);
++bool nmb_command_buffer_depth_stencil_stats(const NmbCommandBuffer *, uint64_t * /* copies, bytes, reused passes */);
+ void nmb_gpu_diagnostic_hook(void (*hook)(uint32_t,uint64_t,uint64_t,uint64_t));
+ /* Runtime-v2 DEBUG metrics, 32 words: version; submissions, submit infos, submit ns/max ns,
+    queue-lock ns; passes, barriers, copied/zeroed bytes; pipelines, pipeline ns;
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index c1090f9..cc69349 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -734,9 +734,9 @@ pub(crate) const PUBLIC_ANSWERS: &[(&str, u32)] = &[
+     ("supportsTextureSampleCount:", 3),
+     ("supportsVertexAmplificationCount:", 3),
+     ("supportsRasterizationRateMapWithLayerCount:", 3),
+-    ("supportsFamily:", 3),
++    ("supportsFamily:", 4),
+     ("supportsPrimitiveType:", 3),
+-    ("supportsTextureWriteRoundingMode:", 3),
++    ("supportsTextureWriteRoundingMode:", 4),
+ ];
+ 
+ /// Every selector `nmb_device_answer` takes, with its kind, as C strings.
+@@ -1633,7 +1633,7 @@ unsafe fn specialized(library: *mut NmbLibrary, name: *const c_char, constants:
+         if zero_rest {
+             let generic = get(library)?.0.new_function_with_name(name).map_err(e("function"))?;
+             for (key, constant) in generic.function_constants_dictionary().map_err(e("function constants"))? {
+-                if values.by_name.contains_key(&key) || values.by_index.contains_key(&constant.index()) {
++                if values.by_name.contains_key(key) || values.by_index.contains_key(&constant.index()) {
+                     continue;
+                 }
+                 let ty = constant.data_type();
+@@ -2029,6 +2029,7 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
+         }
+         out.depth_format = optional_format(d.depth_format)?;
+         out.stencil_format = optional_format(d.stencil_format)?;
++        crate::depth_stencil::normalize_pipeline(&mut out);
+         out.raster_sample_count = d.samples.max(1) as u32;
+         out.input_primitive_topology = raw::<PrimitiveTopologyClass>(d.topology, "topology")?;
+         out.rasterization_enabled = d.rasterization != 0;
+@@ -2524,13 +2525,13 @@ pub extern "C" fn nmb_depth_stencil_release(state: *mut NmbDepthStencil) {
+ 
+ // ---- queues and command buffers ----
+ 
+-pub struct NmbQueue(CommandQueue);
+-pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>);
++pub struct NmbQueue(CommandQueue, Arc<crate::depth_stencil::Pool>);
++pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>, Arc<crate::depth_stencil::Pool>, Arc<crate::depth_stencil::Session>);
+ static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+-    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?))))
++    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?, Arc::new(crate::depth_stencil::Pool::default())))))
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -2541,19 +2542,31 @@ pub extern "C" fn nmb_queue_release(queue: *mut NmbQueue) {
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbCommandBuffer {
+     guard(std::ptr::null_mut(), || {
++        let id = COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let pool = get(queue)?.1.clone();
+         let queue = &get(queue)?.0;
+         let command = queue.command_buffer().map_err(e("command buffer"))?;
+         let owners = Arc::new(Mutex::new(Vec::<Owner>::new()));
+         let held = owners.clone();
+-        command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()).map_err(e("resource retirement"))?;
++        command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear())
++            .map_err(e("resource retirement"))?;
+         Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
+-            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None))))
++            id, owners, queue.clone(), Mutex::new(None), pool, Arc::new(crate::depth_stencil::Session::default()))))
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_release(command_buffer: *mut NmbCommandBuffer) {
+-    release(command_buffer)
++    guard((), || {
++        if !command_buffer.is_null() {
++            // The runtime FIFO retains an explicit enqueue even before commit. Once the
++            // frontend object is gone, remove that reservation so it cannot strand the
++            // queue's later work or consume its bounded command-buffer slots forever.
++            get(command_buffer)?.0.discard_uncommitted();
++            release(command_buffer);
++        }
++        Ok(())
++    })
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -2642,6 +2655,7 @@ pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffe
+         let mut completion = buffer.5.lock().unwrap_or_else(|e| e.into_inner());
+         if completion.is_none() { *completion = Some(crate::completion::Completion::attach(&buffer.0).map_err(e("completion handler"))?); }
+         drop(completion);
++        buffer.7.flush()?;
+         buffer.0.commit().map_err(e("commit"))?;
+         Ok(true)
+     });
+@@ -2813,6 +2827,7 @@ pub extern "C" fn nmb_shared_event_notify(event: *mut NmbEvent, value: u64, hand
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_signal_event(command_buffer: *mut NmbCommandBuffer, event: *mut NmbEvent, value: u64) -> bool {
+     guard(false, || {
++        get(command_buffer)?.7.flush()?;
+         get(command_buffer)?.0.encode_signal_event(get(event)?.as_ref(), value).map_err(e("signal event"))?;
+         Ok(true)
+     })
+@@ -2821,6 +2836,7 @@ pub extern "C" fn nmb_command_buffer_signal_event(command_buffer: *mut NmbComman
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_wait_event(command_buffer: *mut NmbCommandBuffer, event: *mut NmbEvent, value: u64) -> bool {
+     guard(false, || {
++        get(command_buffer)?.7.flush()?;
+         get(command_buffer)?.0.encode_wait_for_event(get(event)?.as_ref(), value).map_err(e("wait for event"))?;
+         Ok(true)
+     })
+@@ -2875,6 +2891,7 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
+ pub struct NmbEncoder {
+     command_buffer_id: u64,
+     kind: NmbEncoderKind,
++    separated_depth_stencil: Option<crate::depth_stencil::Emulation>,
+ }
+ 
+ enum NmbEncoderKind {
+@@ -2897,9 +2914,11 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
+             _ => return Err("invalid compute dispatch type".into()),
+         };
+         let cb = get(command_buffer)?;
++        cb.7.flush()?;
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
++            separated_depth_stencil: None,
+         }))
+     })
+ }
+@@ -2908,9 +2927,11 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
+ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
+     guard(std::ptr::null_mut(), || {
+         let cb = get(command_buffer)?;
++        cb.7.flush()?;
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
++            separated_depth_stencil: None,
+         }))
+     })
+ }
+@@ -3008,10 +3029,37 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
+             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
+         }
+         let cb = get(command_buffer)?;
+-        let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
++        let mut separated_depth_stencil = None;
++        let reuse = match (optional(d.depth.texture)?, optional(d.stencil.texture)?) {
++            (Some(depth),Some(stencil)) => cb.7.matches(&pass,&*depth.0.live()?,&*stencil.0.live()?),
++            _ => false,
++        };
++        if !reuse { cb.7.flush()?; }
++        // A matching continuation already took the DepthStencilViews fallback at the same
++        // original image/level/slice; don't open a rendering on its stale original textures.
++        let original = if reuse {
++            Err(metal2vulkan_runtime::Error::Unsupported(metal2vulkan_runtime::Gap::RenderPass {
++                kind: metal2vulkan_runtime::RenderPassKind::DepthStencilViews,
++            }))
++        } else { cb.0.render_command_encoder(&pass) };
++        let encoder = match original {
++            Ok(encoder) => encoder,
++            Err(metal2vulkan_runtime::Error::Unsupported(metal2vulkan_runtime::Gap::RenderPass {
++                kind: metal2vulkan_runtime::RenderPassKind::DepthStencilViews,
++            })) => {
++                let emulation = crate::depth_stencil::Emulation::prepare_cached(&cb.6, &cb.1, &cb.0, &mut pass,
++                    &*get(d.depth.texture)?.0.live()?, &*get(d.stencil.texture)?.0.live()?, &cb.7)?;
++                cb.3.lock().unwrap_or_else(|e| e.into_inner()).push(emulation.owner());
++                let encoder = cb.0.render_command_encoder(&pass).map_err(e("packed depth/stencil encoder"))?;
++                separated_depth_stencil = Some(emulation);
++                encoder
++            }
++            Err(error) => return Err(format!("render encoder: {error:?}")),
++        };
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Render(encoder),
++            separated_depth_stencil,
+         }))
+     })
+ }
+@@ -3029,6 +3077,7 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
+             NmbEncoderKind::Render(r) => r.end_encoding(),
+             NmbEncoderKind::Blit(b) => b.end_encoding(),
+         };
++        if let Some(separated) = encoder.separated_depth_stencil { separated.finish()?; }
+         Ok(true)
+     })
+ }
+@@ -3225,7 +3274,11 @@ pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32,
+         if let Some(ref tex) = texture {
+             tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
+         }
+-        let texture = texture.as_deref().map(|texture| &**texture);
++        let redirected = match (enc.separated_depth_stencil.as_ref(), texture.as_deref()) {
++            (Some(separated), Some(texture)) => separated.redirected(texture)?,
++            _ => None,
++        };
++        let texture = redirected.or_else(|| texture.as_deref().map(|texture| &**texture));
+         match (&mut enc.kind, stage) {
+             (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
+             (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
+@@ -3405,6 +3458,7 @@ pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, ac
+         render(encoder)?
+             .set_depth_store_action(action)
+             .map_err(e("depth store action"))?;
++        if let Some(separated) = get_mut(encoder)?.separated_depth_stencil.as_mut() { separated.set_store(0,action); }
+         Ok(true)
+     })
+ }
+@@ -3416,6 +3470,7 @@ pub extern "C" fn nmb_render_set_stencil_store_action(encoder: *mut NmbEncoder,
+         render(encoder)?
+             .set_stencil_store_action(action)
+             .map_err(e("stencil store action"))?;
++        if let Some(separated) = get_mut(encoder)?.separated_depth_stencil.as_mut() { separated.set_store(1,action); }
+         Ok(true)
+     })
+ }
+@@ -3701,7 +3756,7 @@ pub extern "C" fn nmb_function_constant_at(function: *const NmbFunction, at: u32
+                                            data_type: *mut u64, required: *mut bool) -> bool {
+     guard(false, || {
+         let constants = get(function)?.0.function_constants_dictionary().map_err(e("function constants"))?;
+-        let (key, constant) = constants.iter().nth(at as usize).ok_or("no such constant")?;
++        let (key, constant) = constants.get(at as usize).ok_or("no such constant")?;
+         if name.is_null() || capacity == 0 || index.is_null() || data_type.is_null() || required.is_null() {
+             return Err("null out".into());
+         }
+@@ -3723,7 +3778,7 @@ pub extern "C" fn nmb_function_constant_at(function: *const NmbFunction, at: u32
+ pub extern "C" fn nmb_function_constant_name_size(function: *const NmbFunction, at: u32) -> usize {
+     guard(0, || {
+         let constants = get(function)?.0.function_constants_dictionary().map_err(e("function constants"))?;
+-        Ok(constants.iter().nth(at as usize).ok_or("no such constant")?.0.len() + 1)
++        Ok(constants.get(at as usize).ok_or("no such constant")?.0.len() + 1)
+     })
+ }
+ #[unsafe(no_mangle)]
+@@ -3786,7 +3841,7 @@ pub extern "C" fn nmb_queue_new_with_max_command_buffer_count(device: *mut NmbDe
+     guard(std::ptr::null_mut(), || {
+         let count = u32::try_from(count).map_err(e("command queue limit"))?;
+         let queue = get(device)?.0.new_command_queue(count).map_err(e("command queue"))?;
+-        Ok(Box::into_raw(Box::new(NmbQueue(queue))))
++        Ok(Box::into_raw(Box::new(NmbQueue(queue, Arc::new(crate::depth_stencil::Pool::default())))))
+     })
+ }
+ 
+@@ -3794,6 +3849,19 @@ pub extern "C" fn nmb_queue_new_with_max_command_buffer_count(device: *mut NmbDe
+ pub extern "C" fn nmb_command_buffer_diagnostic_id(buffer: *const NmbCommandBuffer) -> u64 {
+     guard(0, || Ok(get(buffer)?.2))
+ }
++
++/// Copies depth/stencil transfer commands, payload bytes and adjacent-pass reuse counts.
++/// `out` addresses three u64 words.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_command_buffer_depth_stencil_stats(buffer: *const NmbCommandBuffer, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() { return Err("null depth/stencil statistics".into()); }
++        let stats=get(buffer)?.7.stats();
++        // SAFETY: the caller provides the three-word output declared by the C ABI.
++        unsafe {std::ptr::copy_nonoverlapping(stats.as_ptr(),out,3);}
++        Ok(true)
++    })
++}
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_gpu_diagnostic_hook(hook: extern "C" fn(u32,u64,u64,u64)) {
+     crate::trace::set_diagnostic_hook(hook);
+diff --git a/bridge/NativeMetalPurge.rs b/bridge/NativeMetalPurge.rs
+index 227a26f..0cc567d 100644
+--- a/bridge/NativeMetalPurge.rs
++++ b/bridge/NativeMetalPurge.rs
+@@ -173,7 +173,7 @@ trait Candidate: Send + Sync {
+ }
+ 
+ /// A kind of resource the bridge can make again from its description.
+-pub trait Kind: Clone + Send + Sync + 'static {
++pub trait Kind: Sized + Send + Sync + 'static {
+     /// What the resource was made of.
+     type Recipe: Send + Sync + 'static;
+     fn make(device: &Device, recipe: &Self::Recipe) -> Result<Self, String>;
+@@ -237,8 +237,8 @@ fn discardable(state: PurgeableState) -> bool {
+ }
+ 
+ struct Slot<T> {
+-    /// The runtime object; `None` while the resource is discarded.
+-    object: Option<T>,
++    /// Calls retain the placement as a unit after releasing the slot lock.
++    object: Option<Arc<T>>,
+     /// The state Metal answers: the runtime's own, but Empty while `lost`.
+     state: PurgeableState,
+     /// When the state last changed, or the resource was last placed again by a use.
+@@ -281,7 +281,7 @@ impl<T: Kind> Cell<T> {
+     }
+ 
+     /// The object, placed again where it was discarded: the use of a resource whose caller did not set NonVolatile first.
+-    fn live(&self) -> Result<T, String> {
++    fn live(&self) -> Result<Arc<T>, String> {
+         if let Some(object) = &lock(&self.slot).object {
+             return Ok(object.clone());
+         }
+@@ -290,7 +290,7 @@ impl<T: Kind> Cell<T> {
+     }
+ 
+     /// The object where the resource has one, placing nothing.
+-    fn peek(&self) -> Option<T> {
++    fn peek(&self) -> Option<Arc<T>> {
+         lock(&self.slot).object.clone()
+     }
+ 
+@@ -316,7 +316,7 @@ impl<T: Kind> Cell<T> {
+                 counts.again[how].fetch_add(1, Relaxed);
+                 counts.again_bytes[how].fetch_add(self.bytes, Relaxed);
+                 counts.out_bytes.fetch_sub(self.bytes, Relaxed);
+-                slot.object = Some(made);
++                slot.object = Some(Arc::new(made));
+                 slot.since = Instant::now();
+                 self.out.store(false, SeqCst);
+                 self.list();
+@@ -357,7 +357,7 @@ impl<T: Kind> Cell<T> {
+             }
+         }
+         // Not lost: the resource has its object, and its state is the runtime's.
+-        let object = slot.object.clone().expect("a resource whose contents were not discarded has its object");
++        let object = slot.object.as_ref().expect("a resource whose contents were not discarded has its object");
+         let answer = object.state(requested)?;
+         // What the runtime keeps: Volatile asked of an Empty object stays Empty.
+         let now = match requested {
+@@ -476,7 +476,7 @@ impl Drop for Tie {
+ /// retain, so a discard made while the call runs leaves the call's object whole).
+ pub enum Live<'a, T> {
+     Fixed(&'a T),
+-    Placed(T),
++    Placed(Arc<T>),
+ }
+ 
+ impl<T> std::ops::Deref for Live<'_, T> {
+@@ -514,7 +514,7 @@ impl<T: Kind> Resource<T> {
+             return Resource::Fixed(object, None);
+         }
+         let bytes = object.bytes();
+-        let slot = Slot { object: Some(object), state: PurgeableState::NonVolatile, since: Instant::now(), lost: false };
++        let slot = Slot { object: Some(Arc::new(object)), state: PurgeableState::NonVolatile, since: Instant::now(), lost: false };
+         Resource::Kept(Arc::new_cyclic(|me| Cell {
+             purge: Arc::clone(purge),
+             recipe,
+diff --git a/bridge/NativeMetalTexture.rs b/bridge/NativeMetalTexture.rs
+index 9e47a6d..4389619 100644
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -85,7 +85,14 @@ impl TextureDescriptor {
+         d.mipmap_level_count = narrow(self.mipmap_level_count)?;
+         d.sample_count = narrow(self.sample_count)?;
+         d.array_length = narrow(self.array_length)?;
+-        d.usage = self.usage;
++        d.usage = if metal2vulkan::metal::format::block_extent(self.pixel_format).is_some()
++            && self.usage.contains(TextureUsage::SHADER_READ)
++            && !self.usage.contains(TextureUsage::SHADER_WRITE) {
++            // Unity's common texture allocator adds RenderTarget even to ASTC assets.
++            // Keep its Metal metadata, but make only the native compressed sampling image.
++            // Actual attachment use is refused by the runtime descriptor's usage check.
++            self.usage & (TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW)
++        } else { self.usage };
+         d.swizzle = self.swizzle;
+         // Upstream runtime v2 refuses StorageMode::Memoryless (Gap::MemorylessTexture).
+         // Back memoryless descriptors with pooled Private storage while preserving Memoryless
+@@ -118,6 +125,15 @@ impl Deref for Texture {
+     }
+ }
+ impl Texture {
++    pub(crate) fn continuation_eligible(&self) -> bool {
++        // Imported/buffer-backed/heap placements can alias storage through another handle.
++        // Owned images and their views are observed at the command-buffer encoder boundaries.
++        self.lease.is_none() && self.backing.0.is_empty() && self.ycbcr.is_none()
++    }
++    pub(crate) fn backing_identity(&self) -> usize {
++        Arc::as_ptr(&self.backing) as usize
++    }
++
+     pub(crate) fn placed(
+         raw: rt::Texture,
+         descriptor: TextureDescriptor,
+@@ -465,6 +481,46 @@ pub(crate) fn texture_needs_index(pixel_format: PixelFormat, usage: TextureUsage
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn compressed_assets_keep_metadata_but_omit_unusable_attachment_allocation() {
++        for format in [PixelFormat::ASTC6x6LDR, PixelFormat::ASTC6x6SRGB, PixelFormat::BC1RGBA] {
++            let mut d = TextureDescriptor::texture_2d(format, 32, 32, false);
++            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::PIXEL_FORMAT_VIEW;
++            let runtime = d.runtime().unwrap();
++            assert_eq!(runtime.usage, TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW);
++            assert!(d.usage.contains(TextureUsage::RENDER_TARGET));
++            d.usage |= TextureUsage::SHADER_WRITE;
++            assert_eq!(d.runtime().unwrap().usage, d.usage);
++        }
++    }
++
++    #[test]
++    #[ignore = "requires a Vulkan device supporting BC1"]
++    fn gpu_compressed_sampling_asset_preserves_block_bytes_and_refuses_real_attachment_use() {
++        let cache = std::env::temp_dir().join(format!("nmb-compressed-{}", std::process::id()));
++        std::fs::create_dir_all(&cache).unwrap();
++        let (device, registry) = crate::open(c"libvulkan.so.1",
++            &std::ffi::CString::new(cache.to_str().unwrap()).unwrap()).unwrap();
++        let mut d = TextureDescriptor::texture_2d(PixelFormat::BC1RGBA, 8, 8, false);
++        d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++        let texture = Texture::allocate(&device, &d).unwrap();
++        assert_eq!(texture.usage(), d.usage);
++        assert_eq!((&*texture).descriptor().usage, TextureUsage::SHADER_READ);
++        let region = rt::Region {origin:[0;3],size:[8,8,1]};
++        let bytes:Vec<u8> = (0..32).map(|i| (i*7+3) as u8).collect();
++        texture.replace_region(region,0,0,rt::HostBytes::from(&bytes[..]),16,32).unwrap();
++        let mut read=vec![0u8;32];
++        texture.get_bytes(&mut read,16,32,region,0,0).unwrap();
++        assert_eq!(read,bytes);
++        let queue=device.new_command_queue(4).unwrap();
++        let command=queue.command_buffer().unwrap();
++        let mut pass=rt::RenderPassDescriptor::default();
++        pass.color_attachments[0].texture=Some((*texture).clone());
++        assert!(command.render_command_encoder(&pass).is_err());
++        drop((command,pass,queue,texture,registry,device));
++        let _=std::fs::remove_dir_all(cache);
++    }
++
+     #[test]
+     fn memoryless_descriptor_maps_to_private_runtime_storage() {
+         let mut desc = TextureDescriptor::texture_2d(PixelFormat::RG16Float, 46, 46, false);
+diff --git a/bridge/dawn_metal_selectors_host.mm b/bridge/dawn_metal_selectors_host.mm
+index 927e9f6..0eda554 100644
+--- a/bridge/dawn_metal_selectors_host.mm
++++ b/bridge/dawn_metal_selectors_host.mm
+@@ -9,6 +9,8 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurfaceRef.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -80,6 +82,9 @@ static bool mockMacFamily() {
+ const char *nmb_last_error(void) { return gLastErr; }
+ const char *nmb_runtime_build(void) { return "mock-m48-wave1"; }
+ NmbDevice *nmb_device_open(const char *, const char *) { return new NmbDevice{1}; }
++NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*)(void)) {
++    return nmb_device_open(loader, cache);
++}
+ void nmb_device_release(NmbDevice *d) { delete d; }
+ size_t nmb_device_name(const NmbDevice *, char *out, size_t size) {
+     if (out && size) strlcpy(out, "MockAdreno740", size);
+@@ -134,7 +139,7 @@ bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *cb) {
+     {"readWriteTextureSupport", NMB_ANSWER_COUNT},
+     {"supportsTexture2DMultisampleArray", NMB_ANSWER_FLAG},
+     {"supportsTextureSampleCount:", NMB_ANSWER_FLAG_ARG},
+-    {"supportsFamily:", NMB_ANSWER_FLAG_ARG},
++    {"supportsFamily:", NMB_ANSWER_FLAG_SIGNED_ARG},
+ };
+ const char *nmb_device_answer_selector(size_t index, uint32_t *kind) {
+     if (index >= sizeof(kSelectors) / sizeof(kSelectors[0])) return nullptr;
+@@ -419,6 +424,14 @@ int main() {
+         id<MTLDevice> dev = native_bridge_metal_open("fake-vulkan", "/tmp", 0x5143, onMissing);
+         CHECK(dev != nil, "device opened");
+ 
++        SEL sparse = sel_registerName("supportsPlacementSparse");
++        CHECK([dev respondsToSelector:sparse], "placement sparse query exists");
++        CHECK(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sparse), "placement sparse is unsupported");
++        for (NSUInteger point = 0; point != 5; ++point)
++            CHECK(![dev supportsCounterSampling:(MTLCounterSamplingPoint)point], "counter sampling is unsupported");
++        Method family = class_getInstanceMethod(object_getClass(dev), @selector(supportsFamily:));
++        CHECK(family && strcmp(method_getTypeEncoding(family), "B24@0:8q16") == 0, "family argument uses signed encoding");
++
+         // 1. NBDevice: newCommandQueueWithDescriptor:
+         CHECK([dev respondsToSelector:@selector(newCommandQueueWithDescriptor:)], "respondsTo newCommandQueueWithDescriptor:");
+         MTLCommandQueueDescriptor *qd = [MTLCommandQueueDescriptor new];
+diff --git a/bridge/fixtures/stencil-feedback.ll b/bridge/fixtures/stencil-feedback.ll
+new file mode 100644
+index 0000000..097543d
+--- /dev/null
++++ b/bridge/fixtures/stencil-feedback.ll
+@@ -0,0 +1,28 @@
++; SPDX-License-Identifier: MIT
++; Synthetic regression: read stencil texel (0,0) and display uint/255 in red.
++target triple = "air64_v28-apple-macosx26.0.0"
++define <4 x float> @stencil_feedback(<4 x float> %position, <4 x float> %color, ptr addrspace(1) %texture) {
++entry:
++  %sampler = call ptr addrspace(2) @air.get_read_sampler()
++  %read = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %texture, ptr addrspace(2) %sampler, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %values = extractvalue { <4 x i32>, i8 } %read, 0
++  %value = extractelement <4 x i32> %values, i32 0
++  %float = uitofp i32 %value to float
++  %red = fdiv float %float, 2.550000e+02
++  %result = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %red, i32 0
++  ret <4 x float> %result
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++!air.fragment = !{!0}
++!air.version = !{!8}
++!air.language_version = !{!9}
++!0 = !{ptr @stencil_feedback, !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!3 = !{!4, !5, !6}
++!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position", !"air.arg_unused"}
++!5 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color", !"air.arg_unused"}
++!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"stencil"}
++!8 = !{i32 2, i32 8, i32 0}
++!9 = !{!"Metal", i32 4, i32 0, i32 0}
+diff --git a/bridge/m48_wave1_host.mm b/bridge/m48_wave1_host.mm
+index 227d249..b4ccef5 100644
+--- a/bridge/m48_wave1_host.mm
++++ b/bridge/m48_wave1_host.mm
+@@ -118,7 +118,7 @@ bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *cb) {
+     {"readWriteTextureSupport", NMB_ANSWER_COUNT},
+     {"supportsTexture2DMultisampleArray", NMB_ANSWER_FLAG},
+     {"supportsTextureSampleCount:", NMB_ANSWER_FLAG_ARG},
+-    {"supportsFamily:", NMB_ANSWER_FLAG_ARG},
++    {"supportsFamily:", NMB_ANSWER_FLAG_SIGNED_ARG},
+ };
+ const char *nmb_device_answer_selector(size_t index, uint32_t *kind) {
+     if (index >= sizeof(kSelectors) / sizeof(kSelectors[0])) return nullptr;
+diff --git a/bridge/patches/0090-discard-uncommitted-queue-reservations.patch b/bridge/patches/0090-discard-uncommitted-queue-reservations.patch
+new file mode 100644
+index 0000000..3319a4f
+--- /dev/null
++++ b/bridge/patches/0090-discard-uncommitted-queue-reservations.patch
+@@ -0,0 +1,109 @@
++diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
++index b443091..2e438df 100644
++--- a/crates/metal2vulkan-runtime/src/command.rs
+++++ b/crates/metal2vulkan-runtime/src/command.rs
++@@ -702,6 +702,34 @@ impl CommandBuffer {
++         Ok(())
++     }
++ 
+++    /// No Metal counterpart: removes the reservation of an uncommitted command buffer when
+++    /// its consumer releases the last frontend object. The recorder and queue slot are released
+++    /// with the last runtime handle. Committed work and its callbacks are left alone.
+++    ///
+++    /// A consumer must call this only when it will no longer use the command buffer.
+++    pub fn discard_uncommitted(&self) {
+++        let Ok(device) = self.device() else { return };
+++        let core = device.core();
+++        let removed = {
+++            // Match enqueue/commit's lock order. Drop the queue's reference outside both locks:
+++            // its final release can return resources and record deferred rendering cleanup.
+++            let mut work = core.work.lock();
+++            let mut state = self.state();
+++            if state.status == CommandBufferStatus::Enqueued && state.building.is_some() {
+++                let removed = work.discard_uncommitted(&self.inner);
+++                state.status = CommandBufferStatus::NotEnqueued;
+++                self.inner.changed.notify_all();
+++                removed
+++            } else {
+++                None
+++            }
+++        };
+++        if removed.is_some() {
+++            core.work.wake();
+++        }
+++        drop(removed);
+++    }
+++
++     /// `commit`: hands the command buffer to the submit thread and returns. Where nothing is held,
++     /// submission follows the device's commit order, and whatever is ready goes in one
++     /// `vkQueueSubmit2`. A commit after a loss ends at once with
++diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
++index 2abb56b..91f9a3a 100644
++--- a/crates/metal2vulkan-runtime/src/submit.rs
+++++ b/crates/metal2vulkan-runtime/src/submit.rs
++@@ -1647,6 +1647,18 @@ impl WorkState {
++         self.push(cb);
++     }
++ 
+++    /// Removes only an uncommitted reservation. Return its reference for release after the
+++    /// caller drops the work/state locks; the next committed entry can then be staged.
+++    pub(crate) fn discard_uncommitted(&mut self, cb: &Arc<CbInner>) -> Option<Arc<CbInner>> {
+++        let fifo = self.fifos.iter_mut().find(|fifo| fifo.queue.is(&cb.queue))?;
+++        let index = fifo.entries.iter().position(|entry| {
+++            Arc::ptr_eq(&entry.cb, cb) && entry.pending.is_none()
+++        })?;
+++        let entry = fifo.entries.remove(index)?;
+++        self.dirty = true;
+++        Some(entry.cb)
+++    }
+++
++     /// Hands `cb` to the submit thread: at its place where it was enqueued, else at its queue's
++     /// end. With `error` (it ended while enqueued, and its place went), at its queue's end, to
++     /// retire with that error behind the work held or in flight before it.
++diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
++index 59533f2..84358e7 100644
++--- a/crates/metal2vulkan-runtime/src/tests/command.rs
+++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
++@@ -427,6 +427,42 @@ pub(crate) mod on_device {
++     /// handlers on the submit thread, its completed handlers on the completion thread), and runs
++     /// its commands; a queue keeps enqueue order and bounds its command buffers;
++     /// Metal's refusals.
+++    #[test]
+++    fn every_device_discards_uncommitted_reservations_without_canceling_later_work() {
+++        each_device("command_discard_uncommitted", |name, _, device| {
+++            let queue = device.new_command_queue(2).expect("a queue");
+++            let baseline = device.counters().gauges().command_buffers;
+++            // Repeated enqueue/release must never strand the queue's reference or its slot.
+++            for _ in 0..128 {
+++                let first = queue.command_buffer().expect("a command buffer");
+++                first.enqueue().expect("an enqueue");
+++                first.discard_uncommitted();
+++                first.discard_uncommitted();
+++                drop(first);
+++                assert_eq!(device.counters().gauges().command_buffers, baseline, "{name}");
+++            }
+++            let first = queue.command_buffer().expect("an uncommitted head");
+++            first.enqueue().expect("an enqueue");
+++            let second = queue.command_buffer().expect("its follower");
+++            let ran = Arc::new(AtomicUsize::new(0));
+++            let called = Arc::clone(&ran);
+++            second.add_completed_handler(move |_| { called.fetch_add(1, Ordering::SeqCst); })
+++                .expect("a completion handler");
+++            second.commit().expect("a commit");
+++            // Releasing a committed frontend must keep its ordered GPU work and callback.
+++            second.discard_uncommitted();
+++            assert_eq!(second.status(), CommandBufferStatus::Committed, "{name}");
+++            first.discard_uncommitted();
+++            drop(first);
+++            finished(name, &second);
+++            assert_eq!(ran.load(Ordering::SeqCst), 1, "{name}");
+++            // A buffer never enqueued also releases normally.
+++            let third = queue.command_buffer().expect("a new buffer");
+++            third.discard_uncommitted();
+++            drop((third, second, queue, device));
+++        });
+++    }
+++
++     #[test]
++     fn every_device_runs_command_buffers_through_their_states_and_handlers() {
++         each_device("command_states", |name, instance, device| {
+diff --git a/bridge/patches/0091-compressed-unknown-texture-usage.patch b/bridge/patches/0091-compressed-unknown-texture-usage.patch
+new file mode 100644
+index 0000000..b7f60ed
+--- /dev/null
++++ b/bridge/patches/0091-compressed-unknown-texture-usage.patch
+@@ -0,0 +1,40 @@
++diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
++index d1a7177..b3c3ce1 100644
++--- a/crates/metal2vulkan-runtime/src/texture.rs
+++++ b/crates/metal2vulkan-runtime/src/texture.rs
++@@ -3030,6 +3030,11 @@ fn checked(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
++ /// takes it.
++ pub(crate) fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
++     match d.usage.is_empty() {
+++        true if formats::block_extent(d.pixel_format).is_some() => {
+++            // Unknown usage permits every operation the format supports. Compressed
+++            // blocks cannot be render targets or shader-written images on Metal.
+++            TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW
+++        }
++         true => {
++             TextureUsage::SHADER_READ
++                 | TextureUsage::SHADER_WRITE
++@@ -7287,3 +7292,23 @@ impl Texture {
++         }
++     }
++ }
+++
+++#[cfg(test)]
+++mod compressed_unknown_usage_tests {
+++    use super::*;
+++
+++    #[test]
+++    fn unknown_compressed_usage_keeps_sampling_and_views_without_attachment_writes() {
+++        for pf in [PixelFormat::ASTC6x6LDR, PixelFormat::ASTC6x6SRGB,
+++                   PixelFormat::ASTC4x4LDR, PixelFormat::BC1RGBA, PixelFormat::ETC2RGB8] {
+++            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 16, 16);
+++            d.usage = TextureUsage::empty();
+++            assert_eq!(usage_taken(&d), TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW);
+++            d.usage = TextureUsage::RENDER_TARGET;
+++            assert_eq!(usage_taken(&d), TextureUsage::RENDER_TARGET);
+++        }
+++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
+++        d.usage = TextureUsage::empty();
+++        assert!(usage_taken(&d).contains(TextureUsage::RENDER_TARGET));
+++    }
+++}
+diff --git a/bridge/patches/0092-depth-stencil-attachment-read-shadows.patch b/bridge/patches/0092-depth-stencil-attachment-read-shadows.patch
+new file mode 100644
+index 0000000..1202a52
+--- /dev/null
++++ b/bridge/patches/0092-depth-stencil-attachment-read-shadows.patch
+@@ -0,0 +1,42 @@
++diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
++index b9dc55a..bc574ca 100644
++--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
+++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
++@@ -2944,7 +2944,11 @@ impl RenderCommandEncoder {
++                 continue;
++             }
++             let regions: Vec<vk::ImageCopy> = (copied.iter())
++-                .map(|area| region(area, s.aspects))
+++                .flat_map(|area| {
+++                    [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]
+++                        .into_iter().filter(move |&aspect| s.aspects.contains(aspect))
+++                        .map(move |aspect| region(area, aspect))
+++                })
++                 .collect();
++             count += copied.len() as u64;
++             bytes += (copied.iter())
++diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
++index b3c3ce1..e5367ab 100644
++--- a/crates/metal2vulkan-runtime/src/texture.rs
+++++ b/crates/metal2vulkan-runtime/src/texture.rs
++@@ -2155,8 +2155,9 @@ impl Plan {
++     fn reads_attachments(&self, core: &Core) -> bool {
++         core.attachment_reads
++             && self.sampled.is_some()
++-            && self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++-            && self.aspects == vk::ImageAspectFlags::COLOR
+++            && (self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+++                || (self.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+++                    && self.samples == vk::SampleCountFlags::TYPE_1))
++     }
++ 
++     /// Whether the device makes the shadow of an image of the plan over `shape`: its image format
++@@ -3204,7 +3205,7 @@ fn planned(
++     // it has the attachment feedback loop, else through a copy into the image's shadow. The image
++     // takes the sampled usage for it where shaders do not read the texture.
++     let mut attachment_reads = plan.reads_attachments(core);
++-    let looped = attachment_reads && core.feedback_loop;
+++    let looped = attachment_reads && core.feedback_loop && plan.aspects == vk::ImageAspectFlags::COLOR;
++     let mut image_usage = plan.usage;
++     if attachment_reads {
++         image_usage |= vk::ImageUsageFlags::SAMPLED;
+diff --git a/bridge/patches/0093-opt-in-native-depth-stencil-feedback.patch b/bridge/patches/0093-opt-in-native-depth-stencil-feedback.patch
+new file mode 100644
+index 0000000..cf79c66
+--- /dev/null
++++ b/bridge/patches/0093-opt-in-native-depth-stencil-feedback.patch
+@@ -0,0 +1,101 @@
++diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
++index 7b5e5ad..33bce43 100644
++--- a/crates/metal2vulkan-runtime/src/device.rs
+++++ b/crates/metal2vulkan-runtime/src/device.rs
++@@ -315,6 +315,8 @@ pub(crate) struct Core {
++     /// every render pipeline takes its colour flag, and a draw reads an attachment of its pass
++     /// with the image in the feedback layout.
++     pub(crate) feedback_loop: bool,
+++    /// Opt-in depth/stencil native feedback comparison; shadows remain the default.
+++    pub(crate) depth_feedback: bool,
++     /// `vkCmdSetAttachmentFeedbackLoopEnableEXT` when `VK_EXT_attachment_feedback_loop_dynamic_state`
++     /// is enabled; `None` falls back to static `VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`.
++     pub(crate) feedback_loop_dynamic: Option<CmdSetAttachmentFeedbackLoopEnableEXT>,
++@@ -980,6 +982,8 @@ impl Device {
++             ticks,
++             calibrated,
++             feedback_loop: capabilities.feedback_loop,
+++            depth_feedback: capabilities.feedback_loop
+++                && std::env::var("NATIVE_METAL_DS_FEEDBACK").as_deref() == Ok("1"),
++             feedback_loop_dynamic,
++             fb_inpass,
++             fault,
++diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
++index 73bc8c0..b162b5b 100644
++--- a/crates/metal2vulkan-runtime/src/render.rs
+++++ b/crates/metal2vulkan-runtime/src/render.rs
++@@ -1255,7 +1255,9 @@ impl RenderCompiled {
++             flags: feedback_pipeline_flags(
++                 core.feedback_loop,
++                 core.feedback_loop_dynamic.is_some(),
++-            ),
+++            ) | if core.depth_feedback && core.feedback_loop_dynamic.is_none() {
+++                vk::PipelineCreateFlags::DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_EXT
+++            } else { vk::PipelineCreateFlags::empty() },
++             primary: Main::default(),
++             named: named.map(|list| (list, Main::default())),
++             later: Mutex::new(Vec::new()),
++diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
++index bc574ca..0958140 100644
++--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
+++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
++@@ -2710,6 +2710,8 @@ impl RenderCommandEncoder {
++     /// active render target falls back to a full `ordered()` render-pass barrier.
++     fn can_order_in_pass(&self, cross_pixel_reads: bool) -> bool {
++         self.core.fb_inpass
+++            && !self.pass.depth.iter().chain(&self.pass.stencil).any(|t|
+++                self.moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
++             && !self.wrote
++             && !self.moved.is_empty()
++             && self.rendering_open
++@@ -2801,7 +2803,7 @@ impl RenderCommandEncoder {
++                 images.push(layout_barrier(image, range, home, looped));
++             }
++         }
++-        for t in self.pass.colors.iter_mut().flatten() {
+++        for t in self.pass.colors.iter_mut().flatten().chain(self.pass.depth.iter_mut()).chain(self.pass.stencil.iter_mut()) {
++             if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
++                 t.layout = looped;
++             }
++@@ -2871,7 +2873,15 @@ impl RenderCommandEncoder {
++                         copy_source: target
++                             .texture
++                             .copy_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
++-                        texel: target.texture.texel_bytes(),
+++                        texel: match a.format {
+++                            vk::Format::D32_SFLOAT_S8_UINT => 5,
+++                            vk::Format::D24_UNORM_S8_UINT => 4,
+++                            vk::Format::D16_UNORM_S8_UINT => 3,
+++                            vk::Format::D32_SFLOAT => 4,
+++                            vk::Format::D16_UNORM => 2,
+++                            vk::Format::S8_UINT => 1,
+++                            _ => target.texture.texel_bytes(),
+++                        },
++                         held: Held::default(),
++                         cleared: target.clear_color().filter(|_| same),
++                     });
++@@ -3706,7 +3716,9 @@ impl RenderCommandEncoder {
++             || reads_unbound
++             || unslotted
++         {
++-            vk::ImageAspectFlags::COLOR
+++            vk::ImageAspectFlags::COLOR | if self.core.depth_feedback {
+++                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+++            } else { vk::ImageAspectFlags::empty() }
++         } else {
++             vk::ImageAspectFlags::empty()
++         };
++diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
++index e5367ab..60d8074 100644
++--- a/crates/metal2vulkan-runtime/src/texture.rs
+++++ b/crates/metal2vulkan-runtime/src/texture.rs
++@@ -3205,7 +3205,8 @@ fn planned(
++     // it has the attachment feedback loop, else through a copy into the image's shadow. The image
++     // takes the sampled usage for it where shaders do not read the texture.
++     let mut attachment_reads = plan.reads_attachments(core);
++-    let looped = attachment_reads && core.feedback_loop && plan.aspects == vk::ImageAspectFlags::COLOR;
+++    let looped = attachment_reads && core.feedback_loop
+++        && (plan.aspects == vk::ImageAspectFlags::COLOR || core.depth_feedback);
++     let mut image_usage = plan.usage;
++     if attachment_reads {
++         image_usage |= vk::ImageUsageFlags::SAMPLED;
+diff --git a/bridge/patches/0097-stage-io-half-rgb9e5.patch b/bridge/patches/0097-stage-io-half-rgb9e5.patch
+new file mode 100644
+index 0000000..2e439ed
+--- /dev/null
++++ b/bridge/patches/0097-stage-io-half-rgb9e5.patch
+@@ -0,0 +1,25 @@
++diff --git a/crates/metal2vulkan/src/lower/stage_io/word_color.rs b/crates/metal2vulkan/src/lower/stage_io/word_color.rs
++index 265534fa40..869f50faa7 100644
++--- a/crates/metal2vulkan/src/lower/stage_io/word_color.rs
+++++ b/crates/metal2vulkan/src/lower/stage_io/word_color.rs
++@@ -22,7 +22,7 @@
++ //! refuses it (`ColorAttachment`).
++ 
++ use crate::air::intrinsics::PackFormat;
++-use crate::error::{Error, Feature, Unsupported};
+++use crate::error::Error;
++ use crate::lower::arith::color_write::half_rounded;
++ use crate::lower::arith::ops::{fsplat, splat, ty};
++ use crate::lower::arith::{pack, FloatFmt, Form, Held};
++@@ -58,9 +58,8 @@ pub(super) fn plan(
++     if !matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) {
++         return Ok(None);
++     }
++-    if word == WordAttachment::Rgb9e5 && f.float_fmt() != Some(FloatFmt::F32) {
++-        return Err(Unsupported::not_implemented(Feature::Format).into());
++-    }
+++    // iOS 16 QuartzCore downsample_4_frag_lph writes half4 (already held widened in f32
+++    // containers by FloatFmt::Half) to MTLPixelFormatRGB9E5Float word attachments.
++     cx.families
++         .stage_io
++         .interface
+diff --git a/bridge/patches/0098-gl-language-version.patch b/bridge/patches/0098-gl-language-version.patch
+new file mode 100644
+index 0000000..92e44e0
+--- /dev/null
++++ b/bridge/patches/0098-gl-language-version.patch
+@@ -0,0 +1,34 @@
++--- a/crates/metal2vulkan-air/src/abi/module.rs
+++++ b/crates/metal2vulkan-air/src/abi/module.rs
++@@ -126,7 +126,9 @@
++             Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
++             Named::LanguageVersion => {
++                 let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
++-                if n.string(Some("air.language_version"))? != b"Metal" {
+++                // fuxi round 282: OpenGL ES programs (libGLVMPlugin's AIR) name another language here; the AIR is the same.
+++                let language = n.string(Some("air.language_version"))?;
+++                if language.is_empty() {
++                     return Err(site.err(AbiError::BadValue, Some("air.language_version")));
++                 }
++                 abi.language = Some(LanguageVersion(Version {
++@@ -342,6 +344,9 @@
++                 c.denorms_disable = true;
++                 continue;
++             }
+++            // fuxi round 283: OpenGL ES programs (libGLVMPlugin) state native_double_disable; no Adreno shader uses doubles.
+++            // Other compile hints the translator has no use for are skipped as well.
+++            _ if option.starts_with(b"air.compile.") => continue,
++             _ => return Err(site.unknown(key, saw_str(option))),
++         };
++         if slot.is_some_and(|stated| stated != value) {
++--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
+++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
++@@ -308,6 +308,8 @@
++         ("fmod", F(M::Fmod), Same(2)),
++         ("atan2", F(M::Atan2), Same(2)),
++         ("fma", F(M::Fma), Same(3)),
+++        // fuxi round 285: OpenGL ES programs (libGLVMPlugin's AIR) multiply-add with `air.mad`; fused is an allowed result.
+++        ("mad", F(M::Fma), Same(3)),
++         ("mix", F(M::Mix), Same(3)),
++         ("clamp", F(M::Clamp), Same(3)),
++         ("fmin3", F(M::FMin3), Same(3)),
+diff --git a/tools/test-function-constant.py b/tools/test-function-constant.py
+new file mode 100644
+index 0000000..1c69821
+--- /dev/null
++++ b/tools/test-function-constant.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""Check the frontend function-constant class against the Metal ABI."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++source = (Path(__file__).resolve().parents[1] / 'NativeBridgeMetalFrontend.mm').read_text()
++start = source.index('@interface NBFunctionConstant :')
++end = source.index('@end', source.index('@implementation NBFunctionConstant', start)) + len('@end')
++program = '''#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++''' + source[start:end] + '''
++int main(void) {
++  @autoreleasepool {
++    NBFunctionConstant *constant = [NBFunctionConstant new];
++    if (![constant isKindOfClass:MTLFunctionConstant.class] ||
++        ![constant respondsToSelector:@selector(required)]) return 1;
++    constant.required = YES;
++    if (![(MTLFunctionConstant *)constant required]) return 2;
++    constant.required = NO;
++    if ([(MTLFunctionConstant *)constant required]) return 3;
++  }
++  return 0;
++}
++'''
++with tempfile.TemporaryDirectory() as directory:
++    src = Path(directory) / 'test.mm'
++    exe = Path(directory) / 'test'
++    src.write_text(program)
++    subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
++                    str(src), '-framework', 'Foundation', '-framework', 'Metal', '-o', str(exe)], check=True)
++    subprocess.run([str(exe)], check=True)
++print('PASS: function constant Metal class and required getter')

@@ -1,0 +1,37 @@
+[[source]]
+name = "sm8550"
+kind = "soc"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common"
+# Replace with a reviewed 40-character commit from the selected SoC repository.
+commit = "507be685956d29a7e0f256f44547b732618c5375"
+
+# Official ShengUfs plus the device source patch selects the root GPT partition via the
+# vermeer-root-partition boot argument (defaulting to "userdata") and exports
+# native_ufs_root_diagnostics(). Keeps Android's userdata partition untouched
+# by targeting a dedicated "unixnu" partition.
+[[source]]
+name = "ShengUfs"
+kind = "driver"
+git = "https://github.com/UniXNU/ShengUfs.git"
+commit = "31f953f472bc6c06a0483585583283a7fb3ff2ce"
+
+# Freestanding SM8550 DWC3 USB CDC-ACM kernel log, control, and screenshot module.
+[[source]]
+name = "QcomXnuUsbDebug"
+kind = "refer"
+git = "https://github.com/ljhhkx529/QcomXnuUsbDebug.git"
+commit = "de6d7548cf85f7c4f10eee3d6936790eb30bf97d"
+
+# STMicroelectronics FingerTip FTM5 SPI touch protocol and contact tracker for Xiaomi 13 (fuxi).
+[[source]]
+name = "FuxiFtsTouch"
+kind = "refer"
+git = "https://github.com/OddlyLabs/FuxiFtsTouch.git"
+commit = "a923703792a94196cefaf49293c162a4919e202a"
+
+# IOHIDDevice multitouch digitizer and iOS 27 (24A446) edge-gesture bridge.
+[[source]]
+name = "ShengHidInput"
+kind = "refer"
+git = "https://github.com/UniXNU/ShengHidInput.git"
+commit = "d28309218dc11839d1478d384dcc5bdfc5d3563c"

@@ -1,0 +1,115 @@
+# QcomDwc3: changes against https://github.com/UniXNU/QcomDwc3.git @ f5edd26d8c539a4faff2c6de151ba4a3c8796bde (merge-base with origin/main)
+# apply: git -C <checkout of f5edd26d8c539a4faff2c6de151ba4a3c8796bde> apply QcomDwc3.patch
+diff --git a/QcomDwc3.cpp b/QcomDwc3.cpp
+index f97cacf..2490058 100644
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -4,7 +4,9 @@
+ // this class only supplies what an Apple SoC subclass of AppleUSBXDCI supplies, namely the register window, the interrupt, power
+ // and the PHY. Hardware facts come from mainline Linux: sm8550.dtsi, gcc-sm8550.c, dwc3-qcom.c, phy-snps-eusb2.c.
+ #include "OriginalUsbXdciABI.h"
++#ifdef QCOM_DWC3_ENABLE_HOST
+ #include "OriginalUsbXhciABI.h"
++#endif
+ #include "QcomEusb2Phy.h"
+ #include "QcomQmpUsb3.h"
+ #include "GeniI2c.h"
+@@ -333,7 +335,10 @@ bool qmpInit(bool reverse) {
+     return ok;
+ }
+ // The USB 3 path, or false for USB 2 only with the UTMI clock in place of the PIPE clock (a USB 2 cable still works on the former).
++// fuxi (Xiaomi 13) is USB 2.0 only and has no PS5169 retimer: do not touch GPIO 7/11/28/29 or QUP1 SE0 unless usb-ss=1 is forced.
+ bool superSpeedInit() {
++    unsigned ss = 0;
++    if (!PE_parse_boot_argn("usb-ss", &ss, sizeof ss) || !ss) return false;
+     Region tlmm = {};
+     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return false;
+     const bool reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;                   // orientation-gpios, tlmm 11, active high
+@@ -548,6 +553,7 @@ public:
+ };
+ OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
+ 
++#ifdef QCOM_DWC3_ENABLE_HOST
+ // Host mode: Apple's xHCI driver as it is on a PCI controller, with what Linux's dwc3 host glue requires of the core.
+ class QcomDwc3Xhci : public AppleUSBXHCI {
+     OSDeclareDefaultStructors(QcomDwc3Xhci)
+@@ -571,6 +577,7 @@ public:
+     }
+ };
+ OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
++#endif
+ 
+ namespace {
+ bool bringUp() {
+@@ -614,7 +621,9 @@ int gRoleWanted, gRoleApplied, gCoreRole = kRoleDevice;
+ bool gForceHost;
+ Region gGlobals, gXhciRegs;
+ QcomDwc3Nub *gDeviceNub, *gHostNub;
++#ifdef QCOM_DWC3_ENABLE_HOST
+ QcomDwc3Xhci *gHost;
++#endif
+ void wantRole(int role) {
+     if (!gRoleLock) return;
+     IOLockLock(gRoleLock);
+@@ -630,7 +639,9 @@ void cableChanged() {
+         role = kRoleNone;
+         if (gUcsi.connected && gUcsi.usb) {
+             if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;
++#ifdef QCOM_DWC3_ENABLE_HOST
+             else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) role = kRoleHost;
++#endif
+         }
+     }
+     wantRole(gForceHost ? kRoleHost : role);
+@@ -655,11 +666,13 @@ void leaveRole(int role) {
+         native_usb_stats[20] = (uint32_t)gController->cable(false);
+         for (unsigned i = 0; i < 200 && native_usb_stats[13] == before; ++i) IOSleep(10);
+     } else if (role == kRoleHost && gHostNub) {
++#ifdef QCOM_DWC3_ENABLE_HOST
+         // A removed PCI controller's path: the family stops its devices and the controller.
+         gHostNub->terminate(kIOServiceSynchronous);
+         gHostNub->release();
+         gHostNub = nullptr; gHost = nullptr;
+         QcomDwc3Nub::route(nullptr);
++#endif
+     }
+ }
+ // __dwc3_set_mode: a core soft reset between the roles, then the port capability.
+@@ -684,16 +697,18 @@ void setCoreRole(int role) {
+ }
+ // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
+ void followOrientation() {
++    if (!gSuperSpeed) return;
+     Region tlmm = {};
+     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return;
+     const uint32_t reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;
+     tlmm.map->release();
+-    if (gSuperSpeed && reverse != native_usb_stats[34]) {
++    if (reverse != native_usb_stats[34]) {
+         gSuperSpeed = superSpeedInit();
+         if (!gSuperSpeed) selectUtmiClock();
+     }
+ }
+ void enterHost() {
++#ifdef QCOM_DWC3_ENABLE_HOST
+     QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
+     // DWC3_XHCI_REGS_END: the host registers below the global ones.
+     IODeviceMemory *range = IODeviceMemory::withRange(kCore, 0x8000);
+@@ -720,6 +735,7 @@ void enterHost() {
+     OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(range); OSSafeReleaseNULL(zero);
+     if (done) gHostNub = nub;
+     else if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->release();}
++#endif
+ }
+ void enterRole(int role) {
+     if (role == kRoleNone) return;
+@@ -742,7 +758,9 @@ void hostStats() {
+     native_usb_stats[47] = op[0]; native_usb_stats[48] = op[1];
+     native_usb_stats[49] = op[0x400 / 4]; native_usb_stats[50] = op[0x410 / 4];
+     native_usb_stats[51] = gXhciRegs.va[1];
++#ifdef QCOM_DWC3_ENABLE_HOST
+     if (gHost) native_usb_stats[46] = (native_usb_stats[46] & 0xffff00ffu) | (uint32_t)gHost->getPowerState() << 8;
++#endif
+     // What the system's stack enumerated: how many devices now, the last one's vendor and product (kept after it leaves).
+     OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
+     OSIterator *devices = match ? IOService::getMatchingServices(match) : nullptr;
