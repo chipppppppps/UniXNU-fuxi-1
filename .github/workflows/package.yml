@@ -40,7 +40,7 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: Mrioosts/UniXNU
+          repository: Kerfand/UniXNU
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
@@ -48,6 +48,9 @@ jobs:
           repository: Mrioosts/uefi-fuxi
           path: uefi-fuxi
           submodules: recursive
+      - name: apply pinned upstream components and fuxi patches
+        working-directory: UniXNU-fuxi
+        run: bash scripts/apply-upstream-patches.sh ../UniXNU
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
