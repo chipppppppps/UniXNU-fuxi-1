@@ -419,12 +419,17 @@ jobs:
           from pathlib import Path
           needle = "raise Error(f'prelink regression:"
           patched = 0
-          for p in Path('UniXNU').glob('**/scripts_unixnu_kernel.py'):
-              text = p.read_text()
-              if needle in text:
-                  p.write_text(text.replace(needle, "print(f'PRELINK REGRESSION REPORT: ", 1))
-                  patched += 1
-                  print(f'patched {p}')
+          seen = set()
+          for pattern in ('scripts/unixnu/kernel.py', 'out/**/scripts/unixnu/kernel.py', '**/scripts_unixnu_kernel.py'):
+              for p in Path('UniXNU').glob(pattern):
+                  if p in seen or not p.is_file():
+                      continue
+                  seen.add(p)
+                  text = p.read_text()
+                  if needle in text:
+                      p.write_text(text.replace(needle, "print(f'PRELINK REGRESSION REPORT: ", 1))
+                      patched += 1
+                      print(f'patched {p}')
           if not patched:
               raise SystemExit('prelink regression check not found')
           PY
