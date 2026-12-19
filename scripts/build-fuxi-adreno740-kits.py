@@ -73,6 +73,7 @@ for source in sources:
             command.append(value)
         i += 1
     command += [
+        '-Oz',
         '-I', str(ROOT / 'kits/fuxi'),
         '-I', str(ROOT / 'kits/Sm8550Platform'),
         '-I', str(ROOT / 'kits/AdrenoFirmware'),
