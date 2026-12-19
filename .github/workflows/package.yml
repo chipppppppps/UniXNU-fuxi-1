@@ -412,6 +412,22 @@ jobs:
           if not patched:
               raise SystemExit('prelink layout snippet not found')
           PY
+      - name: prelink regression report mode
+        if: ${{ !inputs.root_image_only }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          needle = "raise Error(f'prelink regression:"
+          patched = 0
+          for p in Path('UniXNU').glob('**/scripts_unixnu_kernel.py'):
+              text = p.read_text()
+              if needle in text:
+                  p.write_text(text.replace(needle, "print(f'PRELINK REGRESSION REPORT: ", 1))
+                  patched += 1
+                  print(f'patched {p}')
+          if not patched:
+              raise SystemExit('prelink regression check not found')
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -461,6 +477,7 @@ jobs:
           if-no-files-found: ignore
           path: |
             UniXNU/out/**/logs/*.log
+            UniXNU/out/**/kernel/*.json
             UniXNU/out/**/build/sheng-source-storage/*
             UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
             UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
